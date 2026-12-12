@@ -46,4 +46,4 @@ jobs:
         run: |
           export PATH="$CUDA_HOME/bin:$PATH"
           cmake --preset v100-release -DBUILD_TESTING=ON
-          cmake --build --preset v100-release --parallel 2 --target ninfer_ple_bf16_test
+          cmake --build --preset v100-release --parallel 2 --target ninfer_ple_bf16_test ninfer_cli_options_test
