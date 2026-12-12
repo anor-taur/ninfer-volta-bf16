@@ -8,42 +8,59 @@ permissions:
 jobs:
   sm70:
     runs-on: ubuntu-24.04
-    timeout-minutes: 180
-    container: nvidia/cuda:12.8.1-devel-ubuntu24.04
-    defaults:
-      run:
-        shell: bash
-    env:
-      CC: /usr/bin/gcc-13
-      CXX: /usr/bin/g++-13
-      CUDA_HOME: /usr/local/cuda-12.8
-      DEBIAN_FRONTEND: noninteractive
+    timeout-minutes: 350
     steps:
-      - name: Install build dependencies
-        run: |
-          apt-get update
-          apt-get install -y --no-install-recommends git ca-certificates cmake ninja-build \
-            gcc-13 g++-13 pkg-config python3 libhwloc-dev liburing-dev libjpeg-dev \
-            libavformat-dev libavcodec-dev libavutil-dev libswscale-dev libcurl4-openssl-dev
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v6
         with:
           submodules: recursive
           persist-credentials: false
-      - name: Build and link Volta products
+      - name: Reserve swap for CUDA template instantiation
+        shell: bash
         run: |
+          # Reclaim unused SDKs on this disposable GitHub-hosted VM only.
+          sudo rm -rf /usr/local/lib/android /usr/share/dotnet /opt/ghc /usr/local/.ghcup
+          df -h /
+          free -h
+          sudo fallocate -l 16G /ninfer-build.swap
+          sudo chmod 600 /ninfer-build.swap
+          sudo mkswap /ninfer-build.swap
+          sudo swapon /ninfer-build.swap
+          swapon --show
+      - name: Compile and link SM70 products and fixture tests
+        shell: bash
+        run: |
+          set -euo pipefail
+          docker run --rm -i -v "$GITHUB_WORKSPACE:/src" -w /src \
+            nvidia/cuda:12.8.1-devel-ubuntu24.04 bash -seuo pipefail <<'BUILD'
+          export DEBIAN_FRONTEND=noninteractive
+          apt-get update
+          apt-get install -y --no-install-recommends ca-certificates cmake ninja-build \
+            gcc-13 g++-13 pkg-config python3 libhwloc-dev liburing-dev libjpeg-dev \
+            libavformat-dev libavcodec-dev libavutil-dev libswscale-dev libcurl4-openssl-dev
+          export CC=/usr/bin/gcc-13 CXX=/usr/bin/g++-13 CUDA_HOME=/usr/local/cuda-12.8
           export PATH="$CUDA_HOME/bin:$PATH"
+          # Resolve indirect driver references at link time only on a GPU-less host.
+          ln -s "$CUDA_HOME/lib64/stubs/libcuda.so" /tmp/libcuda.so.1
+          export LDFLAGS="-Wl,-rpath-link,/tmp"
           nvcc --version
           "$CXX" --version
           cmake --version
           cmake --preset v100-release -DCMAKE_CUDA_COMPILER="$CUDA_HOME/bin/nvcc" \
             -DNINFER_ENABLE_DISTRIBUTED=OFF
-          grep -E '^CMAKE_CUDA_ARCHITECTURES:[^=]+=70$' build/v100-release/CMakeCache.txt
+          dir=build/v100-release
+          grep -E '^CMAKE_CUDA_ARCHITECTURES:[^=]+=70$' "$dir/CMakeCache.txt"
+          # Build the memory-heavy cache kernels one at a time, using the exact preset rules.
+          mapfile -t heavy < <(ninja -C "$dir" -t targets all | \
+            awk -F: '/softmax_attention\/dense\/causal_cache\/.*launch\.cu\.o:/ {print $1}')
+          test "${#heavy[@]}" -gt 0
+          trap 'free -h; df -h /; cat /sys/fs/cgroup/memory.events || true' EXIT
+          ninja -C "$dir" -j1 "${heavy[@]}"
+          free -h
           cmake --build --preset v100-release --parallel 2
           for app in ninfer ninfer-serve ninfer-perplexity; do
-            test -x "build/v100-release/apps/$app"
+            test -x "$dir/apps/$app"
+            ls -lh "$dir/apps/$app"
           done
-      - name: Compile fixture tests only
-        run: |
-          export PATH="$CUDA_HOME/bin:$PATH"
           cmake --preset v100-release -DBUILD_TESTING=ON
           cmake --build --preset v100-release --parallel 2 --target ninfer_ple_bf16_test ninfer_cli_options_test
+          BUILD
