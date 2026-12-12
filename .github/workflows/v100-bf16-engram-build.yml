@@ -1,0 +1,49 @@
+name: V100 BF16 Engram build
+on:
+  push:
+    branches: [bf16-engram]
+    paths-ignore: ['docs/**', '*.md']
+permissions:
+  contents: read
+jobs:
+  sm70:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 180
+    container: nvidia/cuda:12.8.1-devel-ubuntu24.04
+    defaults:
+      run:
+        shell: bash
+    env:
+      CC: /usr/bin/gcc-13
+      CXX: /usr/bin/g++-13
+      CUDA_HOME: /usr/local/cuda-12.8
+      DEBIAN_FRONTEND: noninteractive
+    steps:
+      - name: Install build dependencies
+        run: |
+          apt-get update
+          apt-get install -y --no-install-recommends git ca-certificates cmake ninja-build \
+            gcc-13 g++-13 pkg-config python3 libhwloc-dev liburing-dev libjpeg-dev \
+            libavformat-dev libavcodec-dev libavutil-dev libswscale-dev libcurl4-openssl-dev
+      - uses: actions/checkout@v4
+        with:
+          submodules: recursive
+          persist-credentials: false
+      - name: Build and link Volta products
+        run: |
+          export PATH="$CUDA_HOME/bin:$PATH"
+          nvcc --version
+          "$CXX" --version
+          cmake --version
+          cmake --preset v100-release -DCMAKE_CUDA_COMPILER="$CUDA_HOME/bin/nvcc" \
+            -DNINFER_ENABLE_DISTRIBUTED=OFF
+          grep -E '^CMAKE_CUDA_ARCHITECTURES:[^=]+=70$' build/v100-release/CMakeCache.txt
+          cmake --build --preset v100-release --parallel 2
+          for app in ninfer ninfer-serve ninfer-perplexity; do
+            test -x "build/v100-release/apps/$app"
+          done
+      - name: Compile fixture tests only
+        run: |
+          export PATH="$CUDA_HOME/bin:$PATH"
+          cmake --preset v100-release -DBUILD_TESTING=ON
+          cmake --build --preset v100-release --parallel 2 --target ninfer_ple_bf16_test
