@@ -9,12 +9,17 @@ jobs:
   sm70:
     runs-on: ubuntu-24.04
     timeout-minutes: 350
+    # A short object-only check can run while an identical product build is already underway.
+    env:
+      OBJECTS_ONLY: ${{ contains(github.event.head_commit.message, '[objects only]') }}
     steps:
       - uses: actions/checkout@v6
         with:
+          fetch-depth: 0
           submodules: recursive
           persist-credentials: false
       - name: Reserve swap for CUDA template instantiation
+        if: env.OBJECTS_ONLY != 'true'
         shell: bash
         run: |
           # Reclaim unused SDKs on this disposable GitHub-hosted VM only.
@@ -26,29 +31,63 @@ jobs:
           sudo mkswap /ninfer-build.swap
           sudo swapon /ninfer-build.swap
           swapon --show
-      - name: Compile and link SM70 products and fixture tests
+      - name: Configure CUDA 12.8 and GCC 13 for V100
         shell: bash
         run: |
           set -euo pipefail
-          docker run --rm -i -v "$GITHUB_WORKSPACE:/src" -w /src \
-            nvidia/cuda:12.8.1-devel-ubuntu24.04 bash -seuo pipefail <<'BUILD'
-          export DEBIAN_FRONTEND=noninteractive
+          git diff --name-only -z --diff-filter=ACMRT origin/volta...HEAD -- \
+            '*.cpp' '*.cc' '*.cu' '*.c' > "$RUNNER_TEMP/changed-sources"
+          docker run --name sm70 -d -v "$GITHUB_WORKSPACE:/src" -w /src \
+            -v "$RUNNER_TEMP/changed-sources:/changed-sources:ro" \
+            -e CC=/usr/bin/gcc-13 -e CXX=/usr/bin/g++-13 -e CUDA_HOME=/usr/local/cuda-12.8 \
+            -e LDFLAGS=-Wl,-rpath-link,/tmp -e DEBIAN_FRONTEND=noninteractive \
+            nvidia/cuda:12.8.1-devel-ubuntu24.04 sleep infinity
+          docker exec -i sm70 bash -seuo pipefail <<'SETUP'
           apt-get update
           apt-get install -y --no-install-recommends ca-certificates cmake ninja-build \
             gcc-13 g++-13 pkg-config python3 libhwloc-dev liburing-dev libjpeg-dev \
             libavformat-dev libavcodec-dev libavutil-dev libswscale-dev libcurl4-openssl-dev
-          export CC=/usr/bin/gcc-13 CXX=/usr/bin/g++-13 CUDA_HOME=/usr/local/cuda-12.8
           export PATH="$CUDA_HOME/bin:$PATH"
           # Resolve indirect driver references at link time only on a GPU-less host.
           ln -s "$CUDA_HOME/lib64/stubs/libcuda.so" /tmp/libcuda.so.1
-          export LDFLAGS="-Wl,-rpath-link,/tmp"
           nvcc --version
           "$CXX" --version
           cmake --version
           cmake --preset v100-release -DCMAKE_CUDA_COMPILER="$CUDA_HOME/bin/nvcc" \
-            -DNINFER_ENABLE_DISTRIBUTED=OFF
+            -DNINFER_ENABLE_DISTRIBUTED=OFF -DBUILD_TESTING=ON
+          grep -E '^CMAKE_CUDA_ARCHITECTURES:[^=]+=70$' build/v100-release/CMakeCache.txt
+          SETUP
+      - name: Compile changed sources and tests first (no linking)
+        shell: bash
+        run: |
+          docker exec -i sm70 python3 - <<'PY'
+          import json, pathlib, shlex, subprocess
+          root = pathlib.Path.cwd()
+          build = root / 'build/v100-release'
+          changed = {root / f for f in pathlib.Path('/changed-sources').read_text().split('\0') if f}
+          targets, matched = set(), set()
+          for entry in json.loads((build / 'compile_commands.json').read_text()):
+              source = (pathlib.Path(entry['directory']) / entry['file']).resolve()
+              if source not in changed:
+                  continue
+              args = shlex.split(entry['command'])
+              obj = pathlib.Path(entry['directory']) / args[args.index('-o') + 1]
+              targets.add(str(obj.relative_to(build)))
+              print(source.relative_to(root), '->', obj.relative_to(build), flush=True)
+              matched.add(source)
+          changed -= matched
+          if changed or not targets:
+              raise SystemExit(f'Unresolved changed sources or empty target list: {changed}')
+          subprocess.run(['ninja', '-C', str(build), '-j2', *sorted(targets)], check=True)
+          PY
+      - name: Compile and link complete SM70 products and fixture tests
+        if: env.OBJECTS_ONLY != 'true'
+        shell: bash
+        run: |
+          docker exec -i sm70 bash -seuo pipefail <<'BUILD'
+          export PATH="$CUDA_HOME/bin:$PATH"
           dir=build/v100-release
-          grep -E '^CMAKE_CUDA_ARCHITECTURES:[^=]+=70$' "$dir/CMakeCache.txt"
+          cmake --preset v100-release -DBUILD_TESTING=OFF
           # Build the memory-heavy cache kernels one at a time, using the exact preset rules.
           mapfile -t heavy < <(ninja -C "$dir" -t targets all | \
             awk -F: '/softmax_attention\/dense\/causal_cache\/.*launch\.cu\.o:/ {print $1}')
@@ -64,3 +103,6 @@ jobs:
           cmake --preset v100-release -DBUILD_TESTING=ON
           cmake --build --preset v100-release --parallel 2 --target ninfer_ple_bf16_test ninfer_cli_options_test
           BUILD
+      - name: Remove build container
+        if: always()
+        run: docker rm -f sm70 || true
