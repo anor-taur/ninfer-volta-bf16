@@ -9,6 +9,7 @@
 
 #include <algorithm>
 #include <cstdint>
+#include <stdexcept>
 
 namespace ninfer::ops::detail {
 namespace {
@@ -22,6 +23,17 @@ __device__ __forceinline__ std::uint64_t sort_key(std::uint64_t key, int lane) {
             const bool high = ((lane & span) == 0) == ((lane & stride) == 0);
             key             = high ? max(key, peer) : min(key, peer);
         }
+    }
+    return key;
+}
+
+// Five-stage descending bitonic merge for two pre-sorted 16-element sequences arranged as
+// lanes 0..15 descending and lanes 16..31 ascending.
+__device__ __forceinline__ std::uint64_t merge_bitonic_desc(std::uint64_t key, int lane) {
+#pragma unroll
+    for (int stride = 16; stride; stride >>= 1) {
+        const auto peer = __shfl_xor_sync(0xffffffffu, key, stride);
+        key             = (lane & stride) ? min(key, peer) : max(key, peer);
     }
     return key;
 }
@@ -179,8 +191,9 @@ __global__ __launch_bounds__(128, Tiles == 1 ? 8 : 4) void fp8_volta_qpn_topk(
             if (rt == 0) {
                 if (lane < kLinearTopK) best[t][lane] = sorted;
             } else {
-                const auto candidate = (lane < kLinearTopK) ? sorted : best[t][lane - kLinearTopK];
-                const auto merged    = sort_key(candidate, lane);
+                const auto candidate =
+                    (lane < kLinearTopK) ? sorted : best[t][31 - lane];
+                const auto merged = merge_bitonic_desc(candidate, lane);
                 if (lane < kLinearTopK) best[t][lane] = merged;
             }
         }
@@ -234,7 +247,11 @@ void dispatch_topk_fp8_volta_gm(const Tensor& hidden, const uint4* gm_hidden, co
 
 void launch_topk_fp8_volta_small(const Tensor& hidden, const Weight& head, const Tensor*,
                                  const LinearTopKWorkspace& workspace, cudaStream_t stream) {
-    const int columns     = hidden.ne[1];
+    const int columns = hidden.ne[1];
+    if (columns < 1 || columns > 16 || (head.k != 2048 && head.k != 5120)) {
+        throw std::invalid_argument(
+            "linear_topk: volta small FP8 path requires 1 <= columns <= 16 and K in {2048, 5120}");
+    }
     const bool prepacked  = head.layout == QuantLayout::VoltaQpn;
     const auto* gm_hidden = static_cast<const uint4*>(
         volta_stage_bf16_to_gm(hidden.data, head.k, columns, stream));

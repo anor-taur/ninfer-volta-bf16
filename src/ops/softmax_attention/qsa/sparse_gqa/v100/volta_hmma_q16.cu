@@ -816,8 +816,16 @@ void launch_merge_fp8_q16(SparseGqaKernelArguments<GeometryQ16, Ragged> a, Spars
         sparse_gqa_merge_kernel<kFp8Storage><<<queries * a.query_heads, 128, 0, stream>>>(a);
         return;
     case SparseGqaMerge::Warp4:
-        sparse_gqa_merge_warp_kernel<kFp8Storage, 4>
-            <<<queries * ((a.query_heads + 3) / 4), 128, 0, stream>>>(a);
+        if (queries <= 8) {
+            sparse_gqa_merge_warp_kernel<kFp8Storage, 1>
+                <<<queries * a.query_heads, 32, 0, stream>>>(a);
+        } else if (queries <= 16) {
+            sparse_gqa_merge_warp_kernel<kFp8Storage, 2>
+                <<<queries * ((a.query_heads + 1) / 2), 64, 0, stream>>>(a);
+        } else {
+            sparse_gqa_merge_warp_kernel<kFp8Storage, 4>
+                <<<queries * ((a.query_heads + 3) / 4), 128, 0, stream>>>(a);
+        }
         return;
     case SparseGqaMerge::Warp8:
         sparse_gqa_merge_warp_kernel<kFp8Storage, 8>
@@ -836,7 +844,7 @@ void submit_hmma(SparseGqaKernelArguments<GeometryQ16, Ragged> a, int queries,
     const int shared         = common::prepare_shared<bytes, kernel, true>();
     const int groups         = Prefix ? (queries + Warps - 1) / Warps : queries;
     dim3 grid;
-    if constexpr (Ragged) {
+    if constexpr (Ragged && !Prefix) {
         grid = a.adjacent_splits ? dim3(groups * a.kv_heads * a.splits)
                                  : dim3(groups * a.kv_heads, a.splits);
     } else {

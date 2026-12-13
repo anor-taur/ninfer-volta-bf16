@@ -59,6 +59,8 @@ public:
         ops::GdnReplayFoldPlan fold;
     };
 
+    [[nodiscard]] bool has_replay() const noexcept { return !replay_widths_.empty(); }
+
     [[nodiscard]] const Replay& replay(std::int32_t width) const {
         return replay_widths_.at(width - 2);
     }

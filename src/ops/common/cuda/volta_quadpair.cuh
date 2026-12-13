@@ -15,4 +15,11 @@ __device__ __forceinline__ void volta_qpn_mma(float (&d)[8], unsigned a0, unsign
                  : "r"(a0), "r"(a1), "r"(b0), "r"(b1));
 }
 
+// Bijective zero-SMEM column permutation for Volta QPN 32-column FP32 partial buffers:
+// eliminates 4-way HMMA scatter bank conflicts and 2-way paired gate/up gather conflicts
+// while keeping ordinary 32-column gathers 1-way bank-conflict-free.
+__device__ __forceinline__ int volta_qpn_partial_col(int token, int col) {
+    return col ^ (token & 5) ^ ((token & 1) << 4);
+}
+
 } // namespace ninfer::ops::detail

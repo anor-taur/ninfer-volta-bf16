@@ -1,5 +1,6 @@
 #pragma once
 
+#include "core/platform.h"
 #include "runtime/observability/gpu_timing.h"
 
 #include "models/qwen4/program/program.h"
@@ -132,8 +133,10 @@ public:
     void prepare_verify_ids(const execution::BatchView&, int proposal_columns);
     void commit_dflash(const Commit&);
     void execute_dflash_commit(int batch, int width, bool count_tokens,
-                               const SectionRecorder& count_record = {});
-    void fold_main(int width, int batch, const execution::BatchView&, const Tensor& accepted);
+                               const SectionRecorder& count_record = {},
+                               bool include_gdn_fold = true);
+    void fold_main(int width, int batch, const execution::BatchView&, const Tensor& accepted,
+                   bool include_gdn_fold = true);
     void update_decode_counts(int width, int batch, const SectionRecorder&, bool count_tokens);
     void prepare_main();
     void read_drafts(const execution::BatchView&, const StreamSectionRecorder& readback = {},
@@ -217,6 +220,20 @@ public:
     std::optional<ContextFrame> context;
     std::deque<runtime::ExecutionEvent<ExecutionTypes>> events;
     bool drained = false;
+#if NINFER_TARGET_V100
+    void wait_gdn_fold(cudaStream_t stream, bool clear_pending = true);
+    cudaStream_t gdn_fold_stream_ = nullptr;
+    cudaEvent_t gdn_fold_ready_   = nullptr;
+    cudaEvent_t gdn_fold_done_    = nullptr;
+    bool gdn_fold_pending_        = false;
+    DeviceBuffer gdn_fold_meta_;
+    PinnedHostBuffer gdn_fold_host_meta_;
+    Tensor gdn_fold_source_offsets_;
+    Tensor gdn_fold_destination_offsets_;
+    Tensor gdn_fold_accepted_columns_;
+    std::size_t gdn_fold_dst_offset_ = 0;
+    std::size_t gdn_fold_col_offset_ = 0;
+#endif
 };
 
 [[nodiscard]] ops::SamplingConfig sampling_config(const ResolvedSamplingParameters&);

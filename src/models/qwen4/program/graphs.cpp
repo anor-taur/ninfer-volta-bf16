@@ -206,6 +206,11 @@ ResidentTargetCapture bind_resident(RankProgramImpl& p, ops::ContextBucketRange 
     if (split) {
         capture.prefix->forward.body = [&p, batch, boundary, expected = std::move(prefix_expected)](
                                            const ReadoutRecorder& record) {
+#if NINFER_TARGET_V100
+            if (p.gdn_fold_done_)
+                CUDA_CHECK(cudaStreamWaitEvent(p.cuda.stream(), p.gdn_fold_done_,
+                                               cudaEventWaitExternal));
+#endif
             p.gpu_timer.begin_target(true);
             if (batch.tokens == 1) p.install_decode(batch.batch);
             else if (!p.parameters.mtp)
@@ -230,6 +235,11 @@ ResidentTargetCapture bind_resident(RankProgramImpl& p, ops::ContextBucketRange 
                                                     const StreamSectionRecorder& readback) {
         const bool verify = batch.tokens > 1;
         if (!split) {
+#if NINFER_TARGET_V100
+            if (p.gdn_fold_done_)
+                CUDA_CHECK(cudaStreamWaitEvent(p.cuda.stream(), p.gdn_fold_done_,
+                                               cudaEventWaitExternal));
+#endif
             if (!verify) p.install_decode(batch.batch);
             p.gpu_timer.begin_target(true);
             if (verify) {
@@ -266,6 +276,11 @@ OffloadedTargetCapture bind_offloaded(RankProgramImpl& p, ops::ContextBucketRang
     OffloadedTargetCapture capture{.output          = run->block_output(),
                                    .physical_tokens = geometry.physical_tokens};
     capture.prefix = [&p, batch, run] {
+#if NINFER_TARGET_V100
+        if (p.gdn_fold_done_)
+            CUDA_CHECK(
+                cudaStreamWaitEvent(p.cuda.stream(), p.gdn_fold_done_, cudaEventWaitExternal));
+#endif
         if (batch.tokens == 1) p.install_decode(batch.batch);
         else if (!p.parameters.mtp)
             p.prepare_verify_ids(batch, dimension(p.shape.draft_tokens));
@@ -479,7 +494,12 @@ GraphPreparationSample RankProgramImpl::initialize_graphs(GraphPreparationMode m
     if (parameters.draft)
         bindings.commit = [&](const speculative::RoundRoute&, const SectionRecorder&,
                               const SectionRecorder& counts) {
-            execute_dflash_commit(main.batch, main.tokens, true, counts);
+#if NINFER_TARGET_V100
+            const bool include_gdn_fold = !observation.capturing() || !gdn_fold_stream_;
+#else
+            const bool include_gdn_fold = true;
+#endif
+            execute_dflash_commit(main.batch, main.tokens, true, counts, include_gdn_fold);
         };
     else if (parameters.mtp)
         bindings.commit = [&](const speculative::RoundRoute&, const SectionRecorder& repair,
@@ -507,6 +527,12 @@ GraphPreparationSample RankProgramImpl::initialize_graphs(GraphPreparationMode m
 }
 
 void RankProgramImpl::release_graphs() {
+#if NINFER_TARGET_V100
+    if (gdn_fold_stream_) {
+        CUDA_CHECK(cudaStreamSynchronize(gdn_fold_stream_));
+        gdn_fold_pending_ = false;
+    }
+#endif
     resources.synchronize();
     graphs.reset();
     graph_inputs.reset();
