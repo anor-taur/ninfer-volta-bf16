@@ -1,4 +1,5 @@
 #include "artifact/reader.h"
+#include "models/qwen4/ple/disk/table.h"
 #include "models/qwen4/ple/host/table.h"
 #include "models/qwen4/ple/placement.h"
 
@@ -112,8 +113,14 @@ void run(std::uint32_t width) {
         auto params = load();
         check(params.external->payload_read_bytes() == 0);
         params.require_placement(Placement::Host);
-        rejects([&] { params.require_placement(Placement::Disk); });
+        params.require_placement(Placement::Disk);
         rejects([&] { params.require_placement(Placement::Device); });
+        {
+            disk::Table sparse(*params.external, params);
+            check(sparse.geometry().row.bf16() && sparse.geometry().row.bytes() == width * 2);
+            check(sparse.row(0).lut == nullptr && sparse.row(0).offset == 0);
+            check(sparse.row(1).offset == width * 2);
+        }
         Reader unrelated(f.path, DirectoryRole::NgramTable);
         rejects([&] { host::Table wrong(unrelated, params); });
         host::Table loaded(*params.external, params);

@@ -74,7 +74,7 @@ private:
 
 struct CacheEntry {
     std::uint32_t row = none;
-    std::array<std::byte, kMaxNf4RowBytes> bytes;
+    std::array<std::byte, kMaxEncodedRowBytes> bytes;
 };
 
 struct alignas(128) CacheSet {
@@ -93,7 +93,7 @@ struct RowReader::Impl {
     struct Row {
         std::uint32_t id = 0, head = none, parts = 0, active = 0;
         const Nf4Bf16Lut* lut = nullptr;
-        std::array<std::byte, kMaxNf4RowBytes> bytes;
+        std::array<std::byte, kMaxEncodedRowBytes> bytes;
         std::exception_ptr error;
         bool ready = false, abandoned = false, indexed = false;
     };
@@ -159,7 +159,7 @@ struct RowReader::Impl {
             !count || !per_owner || (cache_bytes && cache_bytes < sizeof(CacheSet)))
             throw std::invalid_argument("invalid PLE row reader resources");
         // Later segments start at a V3 file's 4 KiB-aligned payload prefix. Only the
-        // first segment can straddle a read page; each later segment is at most kMaxNf4RowBytes.
+        // first segment can straddle a read page; each later segment is at most kMaxEncodedRowBytes.
         Layout out{
             count,
             per_owner,
@@ -301,14 +301,21 @@ struct RowReader::Impl {
         free_pages.push_back(id);
     }
 
+    void decode_row(const Row& row, std::span<std::uint16_t> output) const {
+        const auto& geometry = table.parameters().row;
+        if (geometry.bf16())
+            std::memcpy(output.data(), row.bytes.data(), geometry.bytes());
+        else
+            decode_nf4_row(std::span(row.bytes).first(geometry.bytes()), *row.lut, output);
+    }
+
     void decode(std::uint32_t id) {
         auto& row = rows[id];
         std::array<std::uint16_t, kMaxRowElements> scratch;
         const auto decoded = std::span(scratch).first(table.parameters().row.elements);
         if (!row.abandoned && !row.error) {
             try {
-                decode_nf4_row(std::span(row.bytes).first(table.parameters().row.bytes()), *row.lut,
-                               decoded);
+                decode_row(row, decoded);
                 cache_row(row);
             } catch (...) { row.error = std::current_exception(); }
         }
@@ -477,8 +484,7 @@ void RowReader::request(std::uint32_t owner_id, std::uint32_t destination, std::
     row.head = target_id;
     owner.targets.push_back(target_id);
     if (row.ready) {
-        decode_nf4_row(std::span(row.bytes).first(p.table.parameters().row.bytes()), *row.lut,
-                       owner.output.subspan(std::size_t(destination) * width, width));
+        p.decode_row(row, owner.output.subspan(std::size_t(destination) * width, width));
     } else {
         ++row.active;
         ++owner.pending;

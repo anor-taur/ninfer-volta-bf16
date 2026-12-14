@@ -1,13 +1,14 @@
 #include "models/qwen4/ple/disk/table.h"
 
 #include <algorithm>
+#include <optional>
 
 namespace ninfer::models::qwen4::ple::disk {
 
 struct Table::Impl {
     struct Shard {
         artifact::FileObjectView object;
-        Nf4Bf16Lut lut;
+        std::optional<Nf4Bf16Lut> lut;
     };
 
     LookupParameters parameters;
@@ -17,6 +18,8 @@ struct Table::Impl {
 
     Impl(const artifact::Reader& reader, LookupParameters params) : parameters(std::move(params)) {
         parameters.require_placement(Placement::Disk);
+        if (parameters.row.bf16() && parameters.external.get() != &reader)
+            throw artifact::ArtifactError("BF16 PLE requires its own table reader");
         std::vector<artifact::ObjectHandle> objects;
         objects.reserve(parameters.shards.size());
         for (const auto& shard : parameters.shards) objects.push_back(shard.object);
@@ -25,6 +28,10 @@ struct Table::Impl {
         for (const auto& shard : parameters.shards) {
             const auto view = backing.object(shard.object);
             max_segments    = std::max(max_segments, view.segments.size());
+            if (parameters.row.bf16()) {
+                shards.push_back({view, std::nullopt});
+                continue;
+            }
             try {
                 shards.push_back({view, make_nf4_bf16_lut(shard.divisor)});
             } catch (const std::invalid_argument& e) {
@@ -48,7 +55,10 @@ RowSource Table::row(std::uint32_t global_row) const {
     const auto& shard      = parameters.shards[index];
     const auto local       = global_row - (shard.row_end - shard.geometry.shape[0]);
     const auto& source     = impl_->shards[index];
-    return {source.object, weight_paged_row_offset(shard.geometry, local), &source.lut};
+    const auto offset      = parameters.row.bf16()
+                                 ? local * parameters.row.bytes()
+                                 : weight_paged_row_offset(shard.geometry, local);
+    return {source.object, offset, source.lut ? &*source.lut : nullptr};
 }
 
 const LookupParameters& Table::parameters() const noexcept { return impl_->parameters; }

@@ -91,7 +91,7 @@ ConstructedModel construct_model(EngineOptions& options) {
         if (architecture != models::Architecture::Qwen4)
             throw std::invalid_argument("--ngram-table requires Qwen4 with PLE");
         if (options.deployment && options.deployment->ranks.size() > 1)
-            throw std::invalid_argument("external BF16 PLE requires single-rank Host placement");
+            throw std::invalid_argument("external ngram PLE requires a single rank");
     }
     switch (architecture) {
     case models::Architecture::Glm5Next: {

@@ -24,9 +24,11 @@ ResolvedLoadPlan::ResolvedLoadPlan(const artifact::Reader& reader,
 const ple::disk::Table& ResolvedLoadPlan::disk_ple_table() {
     if (rank_.ple_placement != ple::Placement::Disk)
         throw std::logic_error("load plan does not use Disk PLE");
-    if (!disk_ple_)
-        disk_ple_ =
-            std::make_shared<const ple::disk::Table>(*reader_, definition_->ple_parameters());
+    if (!disk_ple_) {
+        const auto& params = definition_->ple_parameters();
+        const auto& reader = params.external ? *params.external : *reader_;
+        disk_ple_ = std::make_shared<const ple::disk::Table>(reader, params);
+    }
     return *disk_ple_;
 }
 

@@ -15,11 +15,14 @@ Startup::Startup(const artifact::Reader& definition_source, const artifact::Read
                  const EngineOptions& options, Device device)
     : external_table_(options.ngram_table_path), reader_(rank_source),
       definition_(read_definition(definition_source, load_options(options), external_table_)) {
-    const auto initial = external_table_.empty() ? ple::Placement::Disk : ple::Placement::Host;
+    auto initial = external_table_.empty() ? ple::Placement::Disk : ple::Placement::Host;
     if (!external_table_.empty()) {
-        if (options.ple_placement == PlePlacement::Disk)
+        if (options.ple_placement == PlePlacement::Disk) {
             definition_->ple_parameters().require_placement(ple::Placement::Disk);
-        ple::require_host_placement();
+            initial = ple::Placement::Disk;
+        } else {
+            ple::require_host_placement();
+        }
     }
     if (options.deployment) {
         const auto parallel = plan_parallel(*definition_, *options.deployment);
@@ -30,6 +33,11 @@ Startup::Startup(const artifact::Reader& definition_source, const artifact::Read
         options.max_concurrency, 1,
         options.use_cuda_graph && options.purpose == EnginePurpose::Generation));
     disk_profile_ = execution::describe_model(*definition_);
+    if (!external_table_.empty() && options.ple_placement == PlePlacement::Disk) {
+        auto profile           = std::make_shared<execution::ModelProfile>(*disk_profile_);
+        profile->ple_placement = ple::Placement::Disk;
+        disk_profile_          = std::move(profile);
+    }
     auto resident = resolve_load(reader_, definition_, device, {}, initial);
     if (definition_->config().text.ple) {
         auto with_placement = [&](ple::Placement placement) {
@@ -76,9 +84,11 @@ Startup::plan(DeviceContext& device, const EngineOptions& options, WeightPlaceme
         const bool host      = ple_placement == ple::Placement::Host;
         const bool on_device = ple_placement == ple::Placement::Device;
         const bool on_disk   = ple_placement == ple::Placement::Disk;
-        if (on_disk && !disk_table_)
-            disk_table_ =
-                std::make_shared<const ple::disk::Table>(reader_, definition_->ple_parameters());
+        if (on_disk && !disk_table_) {
+            const auto& params = definition_->ple_parameters();
+            const auto& reader = params.external ? *params.external : reader_;
+            disk_table_ = std::make_shared<const ple::disk::Table>(reader, params);
+        }
         const auto charge = on_device && !materialized ? device_table_bytes_ : 0;
         if (charge > available) return {};
         auto planned =
@@ -97,6 +107,7 @@ Startup::plan(DeviceContext& device, const EngineOptions& options, WeightPlaceme
 
     if (!definition_->config().text.ple) return try_plan(std::nullopt);
     if (!external_table_.empty()) {
+        if (options.ple_placement == PlePlacement::Disk) return try_plan(ple::Placement::Disk);
         // The global offer already excludes model weights and media. Deduct those separately
         // from the node-local estimate only while they are still pending.
         auto local = ple::numa_host_bytes();
@@ -141,6 +152,7 @@ std::unique_ptr<ModelShard> Startup::materialize(DeviceContext& device, const Ex
 
 void Startup::check_host_weight_budget(const EngineOptions& options, std::size_t weight_bytes,
                                        std::size_t available) const {
+    if (options.ple_placement == PlePlacement::Disk) return;
     if (external_table_.empty() && options.ple_placement != PlePlacement::Host) return;
     ple::require_host_placement();
     if (definition_->config().text.ple)

@@ -19,6 +19,7 @@ enum class Placement { Disk, Device, Host };
 inline constexpr std::uint32_t kHeads          = 16;
 inline constexpr std::uint32_t kMaxRowElements = 160;
 inline constexpr std::size_t kMaxNf4RowBytes      = kMaxRowElements * 9 / 16;
+inline constexpr std::size_t kMaxEncodedRowBytes  = kMaxRowElements * sizeof(std::uint16_t);
 
 enum class Encoding { Nf4, Bf16 };
 

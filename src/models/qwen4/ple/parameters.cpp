@@ -10,8 +10,8 @@
 namespace ninfer::models::qwen4::ple {
 
 void LookupParameters::require_placement(Placement placement) const {
-    if (row.bf16() && placement != Placement::Host)
-        throw std::invalid_argument("external BF16 PLE requires Host placement (no disk or device)");
+    if (row.bf16() && placement == Placement::Device)
+        throw std::invalid_argument("external BF16 PLE requires Host or Disk placement");
 }
 
 LookupParameters load_external_table(const std::filesystem::path& path, const LookupParameters& main,
