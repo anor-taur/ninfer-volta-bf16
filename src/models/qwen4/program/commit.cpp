@@ -130,10 +130,11 @@ void RankProgramImpl::execute_mtp_commit(std::int32_t batch, std::int32_t width,
 }
 
 void RankProgramImpl::fold_main(int width, int batch, const execution::BatchView& main,
-                                const Tensor& accepted) {
+                                const Tensor& accepted, bool include_gdn_fold) {
     const auto records = resources.main_records(width, batch);
-    resources.replay(width).fold.execute(main.source_offsets, main.destination_offsets, accepted,
-                                         cuda);
+    if (include_gdn_fold)
+        resources.replay(width).fold.execute(main.source_offsets, main.destination_offsets,
+                                             accepted, cuda);
     ops::qsa_tail_extract(
         resources.states->main_tail(main.source_offsets),
         {records.keys, records.coordinates, main.base_positions, main.valid_columns}, accepted,
@@ -192,20 +193,59 @@ void RankProgramImpl::commit_dflash(const Commit& commit) {
                      resources.ingress().subspan(io.commit_ingress.offset - io.host_region.offset,
                                                  io.commit_ingress.bytes),
                      cuda);
+    const int width = dimension(f.tokens);
+#if NINFER_TARGET_V100
+    const bool async_gdn_fold = gdn_fold_stream_ && width > 1;
+    if (async_gdn_fold) {
+        wait_gdn_fold(cuda.stream());
+        auto* host_base = static_cast<std::byte*>(gdn_fold_host_meta_.data());
+        auto* fold_src  = reinterpret_cast<std::int64_t*>(host_base);
+        auto* fold_dst  = reinterpret_cast<std::int64_t*>(host_base + gdn_fold_dst_offset_);
+        auto* fold_col  = reinterpret_cast<std::int32_t*>(host_base + gdn_fold_col_offset_);
+        const auto rank = parameters.profile->local.rank;
+        for (int b = 0; b < batch; ++b) {
+            fold_src[b] = b < int(f.rows.size()) ? f.rows[b].states.at(rank).source : -1;
+            fold_dst[b] = dest[b];
+            fold_col[b] = accepted[b];
+        }
+        CUDA_CHECK(cudaMemcpyAsync(gdn_fold_meta_.data(), gdn_fold_host_meta_.data(),
+                                   gdn_fold_meta_.size(), cudaMemcpyHostToDevice, cuda.stream()));
+    }
+#endif
     if (f.graph)
         graphs->commit(*f.graph_route, false, count_tokens);
     else
-        execute_dflash_commit(batch, dimension(f.tokens), count_tokens);
+#if NINFER_TARGET_V100
+        execute_dflash_commit(batch, width, count_tokens, {}, !async_gdn_fold);
+#else
+        execute_dflash_commit(batch, width, count_tokens);
+#endif
+#if NINFER_TARGET_V100
+    if (async_gdn_fold) {
+        // Fork GDN fold AFTER commit work finishes on cuda.stream() so compute_done retires
+        // immediately and linear_fold_kernel overlaps the idle host gap + next proposal.
+        CUDA_CHECK(cudaEventRecord(gdn_fold_ready_, cuda.stream()));
+        CUDA_CHECK(cudaStreamWaitEvent(gdn_fold_stream_, gdn_fold_ready_, 0));
+        resources.replay(width).fold.execute(
+            gdn_fold_source_offsets_.slice(0, 0, batch),
+            gdn_fold_destination_offsets_.slice(0, 0, batch),
+            gdn_fold_accepted_columns_.slice(0, 0, batch),
+            device.execution_view(gdn_fold_stream_));
+        CUDA_CHECK(cudaEventRecord(gdn_fold_done_, gdn_fold_stream_));
+        gdn_fold_pending_ = true;
+    }
+#endif
 }
 
 void RankProgramImpl::execute_dflash_commit(int batch, int width, bool count_tokens,
-                                            const SectionRecorder& record_counts) {
+                                            const SectionRecorder& record_counts,
+                                            bool include_gdn_fold) {
     const auto& io = resources.buffers();
     const auto row = [&](const TensorRegion& r) { return device_tensor(r).slice(0, 0, batch); };
     const auto accepted      = row(io.batch.accepted_columns);
     auto main                = resources.main_batch(width, batch, shape.max_context);
     main.destination_offsets = row(io.commit_destination_offsets);
-    if (width > 1) fold_main(width, batch, main, accepted);
+    if (width > 1) fold_main(width, batch, main, accepted, include_gdn_fold);
     append_dflash_context(main, accepted, {0, static_cast<std::uint32_t>(width)});
     const auto sample = packed_tensor(
         io.pending_sample, {dimension(parameters.profile->config.text.hidden), width, batch});

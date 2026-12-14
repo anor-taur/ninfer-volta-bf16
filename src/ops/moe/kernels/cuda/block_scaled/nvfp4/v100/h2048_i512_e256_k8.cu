@@ -124,18 +124,30 @@ __device__ __forceinline__ float dot_fp32_k16_fast(float sum, uint2 packed, std:
     return sum;
 }
 
+__device__ __forceinline__ int v100_moe_w_row(int row) {
+    return (row & ~12) | ((row & 4) << 1) | ((row & 8) >> 1);
+}
+
+__device__ __forceinline__ int v100_moe_pcol32(int tok, int col) {
+    return col ^ (tok & 5) ^ ((tok & 1) << 4);
+}
+
+__device__ __forceinline__ int v100_moe_pcol64(int tok, int col) {
+    return col ^ (tok & 5);
+}
+
 __device__ __forceinline__ void decode_nvfp4_k32_to_smem(half* dst, uint4 w4, std::uint16_t sc16) {
     const half2 sc0 = fp8_pair_to_half2(sc16 & 255u, sc16 & 255u);
     const half2 sc1 = fp8_pair_to_half2((sc16 >> 8) & 255u, (sc16 >> 8) & 255u);
-    __align__(16) half2 h0[4], h1[4], h2[4], h3[4];
-    nvfp4_word_to_half2x4(w4.x, sc0, h0);
-    nvfp4_word_to_half2x4(w4.y, sc0, h1);
-    nvfp4_word_to_half2x4(w4.z, sc1, h2);
-    nvfp4_word_to_half2x4(w4.w, sc1, h3);
-    *reinterpret_cast<uint4*>(dst)      = *reinterpret_cast<const uint4*>(h0);
-    *reinterpret_cast<uint4*>(dst + 8)  = *reinterpret_cast<const uint4*>(h1);
-    *reinterpret_cast<uint4*>(dst + 16) = *reinterpret_cast<const uint4*>(h2);
-    *reinterpret_cast<uint4*>(dst + 24) = *reinterpret_cast<const uint4*>(h3);
+    __align__(16) half2 h[4];
+    nvfp4_word_to_half2x4(w4.x, sc0, h);
+    *reinterpret_cast<uint4*>(dst) = *reinterpret_cast<const uint4*>(h);
+    nvfp4_word_to_half2x4(w4.y, sc0, h);
+    *reinterpret_cast<uint4*>(dst + 8) = *reinterpret_cast<const uint4*>(h);
+    nvfp4_word_to_half2x4(w4.z, sc1, h);
+    *reinterpret_cast<uint4*>(dst + 16) = *reinterpret_cast<const uint4*>(h);
+    nvfp4_word_to_half2x4(w4.w, sc1, h);
+    *reinterpret_cast<uint4*>(dst + 24) = *reinterpret_cast<const uint4*>(h);
 }
 
 // ---------- Decode T == 1 Direct Coalesced Vector Gate + Down ----------
@@ -425,12 +437,15 @@ __global__ __launch_bounds__(128, 8) void grouped_gate_up_decode_v100(
 
     const auto* x_h2       = reinterpret_cast<const uint4*>(x_fp16);
     constexpr int x_stride = H / 8;
-    const auto* x_tok_ptr  = r < count ? (x_h2 + std::int64_t(s_tokens[r]) * x_stride) : nullptr;
-    const int wr           = qp * 8 + r;
+    const auto* x_tok_ptr =
+        (r < count && !s_fb[r]) ? (x_h2 + std::int64_t(s_tokens[r]) * x_stride) : nullptr;
+    const int wr            = qp * 8 + r;
+    const int phys_load_row = v100_moe_w_row(load_row) ^ (load_col << 1);
+    const int phys_wr       = v100_moe_w_row(wr) ^ (warp << 1);
 
     float c[8]{};
     for (int kt = 0; kt < kTiles; ++kt) {
-        decode_nvfp4_k32_to_smem(smem.w_s + load_row * kStride + load_col * 32, rw, rs);
+        decode_nvfp4_k32_to_smem(smem.w_s + phys_load_row * kStride + load_col * 32, rw, rs);
         __syncthreads();
 
         if (kt + 1 < kTiles) load_w(kt + 1, rw, rs);
@@ -440,7 +455,7 @@ __global__ __launch_bounds__(128, 8) void grouped_gate_up_decode_v100(
 #pragma unroll
         for (int s = 0; s < 4; ++s) {
             const uint4 bv =
-                *reinterpret_cast<const uint4*>(smem.w_s + wr * kStride + k_base + s * 8);
+                *reinterpret_cast<const uint4*>(smem.w_s + phys_wr * kStride + k_base + s * 8);
             const uint4 av = x_tok_ptr ? __ldg(x_tok_ptr + x_base + s) : uint4{};
             volta_qpn_mma(c, av.x, av.y, bv.x, bv.y);
             volta_qpn_mma(c, av.z, av.w, bv.z, bv.w);
@@ -452,7 +467,7 @@ __global__ __launch_bounds__(128, 8) void grouped_gate_up_decode_v100(
     for (int i = 0; i < 8; ++i) {
         const int tok_idx = (i & 2) | ((lane & 16) ? 4 : 0) | (lane & 1);
         const int col_idx = (i & 1) | (lane & 2) | ((i >> 2) << 2);
-        smem.partial[warp][tok_idx * 32 + qp * 8 + col_idx] = c[i];
+        smem.partial[warp][tok_idx * 32 + v100_moe_pcol32(tok_idx, qp * 8 + col_idx)] = c[i];
     }
     __syncthreads();
 
@@ -466,11 +481,12 @@ __global__ __launch_bounds__(128, 8) void grouped_gate_up_decode_v100(
             gate_val        = gu.x;
             up_val          = gu.y;
         } else {
-            const int base_e = col * 32 + row_in;
+            const int gate_e = col * 32 + v100_moe_pcol32(col, row_in);
+            const int up_e   = col * 32 + v100_moe_pcol32(col, row_in + 16);
 #pragma unroll
             for (int w = 0; w < 4; ++w) {
-                gate_val += smem.partial[w][base_e];
-                up_val += smem.partial[w][base_e + 16];
+                gate_val += smem.partial[w][gate_e];
+                up_val += smem.partial[w][up_e];
             }
             gate_val = scale_by_divisor(gate_val, s_inv_scale[col], weight.divisor);
             up_val   = scale_by_divisor(up_val, s_inv_scale[col], weight.divisor);
@@ -567,12 +583,15 @@ __global__ __launch_bounds__(128, 8) void grouped_down_decode_v100(
 
     const auto* a_h2       = reinterpret_cast<const uint4*>(prod_fp16);
     constexpr int a_stride = I / 8;
-    const uint4* a_tok_ptr = r < count ? (a_h2 + std::int64_t(s_packed[r]) * a_stride) : nullptr;
-    const int wr           = warp_m * 32 + qp * 8 + r;
+    const uint4* a_tok_ptr =
+        (r < count && !s_fb[r]) ? (a_h2 + std::int64_t(s_packed[r]) * a_stride) : nullptr;
+    const int wr            = warp_m * 32 + qp * 8 + r;
+    const int phys_load_row = v100_moe_w_row(load_row);
+    const int phys_wr       = v100_moe_w_row(wr);
 
     float c[8]{};
     for (int kt = 0; kt < kTiles; ++kt) {
-        decode_nvfp4_k32_to_smem(smem.w_s + load_row * kStride + load_col * 32, rw, rs);
+        decode_nvfp4_k32_to_smem(smem.w_s + phys_load_row * kStride + load_col * 32, rw, rs);
         __syncthreads();
 
         if (kt + 1 < kTiles) load_w(kt + 1, rw, rs);
@@ -582,7 +601,7 @@ __global__ __launch_bounds__(128, 8) void grouped_down_decode_v100(
 #pragma unroll
         for (int s = 0; s < 4; ++s) {
             const uint4 bv =
-                *reinterpret_cast<const uint4*>(smem.w_s + wr * kStride + k_base + s * 8);
+                *reinterpret_cast<const uint4*>(smem.w_s + phys_wr * kStride + k_base + s * 8);
             const uint4 av = a_tok_ptr ? __ldg(a_tok_ptr + a_vec0 + s) : uint4{};
             volta_qpn_mma(c, av.x, av.y, bv.x, bv.y);
             volta_qpn_mma(c, av.z, av.w, bv.z, bv.w);
@@ -594,7 +613,8 @@ __global__ __launch_bounds__(128, 8) void grouped_down_decode_v100(
     for (int i = 0; i < 8; ++i) {
         const int tok_idx = (i & 2) | ((lane & 16) ? 4 : 0) | (lane & 1);
         const int col_idx = (i & 1) | (lane & 2) | ((i >> 2) << 2);
-        smem.partial[warp_k][tok_idx * kBM + warp_m * 32 + qp * 8 + col_idx] = c[i];
+        smem.partial[warp_k][tok_idx * kBM + v100_moe_pcol64(tok_idx, warp_m * 32 + qp * 8 + col_idx)] =
+            c[i];
     }
     __syncthreads();
 
@@ -606,8 +626,9 @@ __global__ __launch_bounds__(128, 8) void grouped_down_decode_v100(
         if (__builtin_expect(s_fb[col] != 0u, false)) {
             val = down_fallback_fp32(prod_fp32, s_packed[col], weight, out_r, s_coeff[col]);
         } else {
-            val = scale_down_val(smem.partial[0][e] + smem.partial[1][e], 1.0f, weight.divisor,
-                                 s_coeff[col]);
+            const int pe = col * kBM + v100_moe_pcol64(col, row_in);
+            val          = scale_down_val(smem.partial[0][pe] + smem.partial[1][pe], 1.0f,
+                                          weight.divisor, s_coeff[col]);
         }
         atomicAdd(routed_sum + std::int64_t(s_tokens[col]) * H + out_r, val);
     }
@@ -685,7 +706,8 @@ __global__ __launch_bounds__(256, 2) void grouped_gate_up_prefill_bn32_v100(
             w_row < 64 ? (row_tile * 64 + w_row) : (row_tile * 64 + (w_row - 64) + I);
         const auto* w_code_row = weight.codes + std::int64_t(g_w_row) * (H / 2);
         const auto* x_ptr =
-            xt < count ? (x_h2 + std::int64_t(s_tokens[xt]) * x_stride) : nullptr;
+            (xt < count && !s_fb[xt]) ? (x_h2 + std::int64_t(s_tokens[xt]) * x_stride) : nullptr;
+        const int phys_w_row = v100_moe_w_row(w_row);
 
         auto load_w = [&](int kt, uint4& rw, std::uint16_t& rs) {
             const int g0 = kt * 4 + w_half * 2;
@@ -698,13 +720,13 @@ __global__ __launch_bounds__(256, 2) void grouped_gate_up_prefill_bn32_v100(
         std::uint16_t rs;
         load_w(0, rw, rs);
         uint4 rx = x_ptr ? __ldg(x_ptr + xk) : uint4{};
-        decode_nvfp4_k32_to_smem(smem.stage.w_s[0] + w_row * kStride + w_half * 32, rw, rs);
+        decode_nvfp4_k32_to_smem(smem.stage.w_s[0] + phys_w_row * kStride + w_half * 32, rw, rs);
         *reinterpret_cast<uint4*>(smem.stage.x_s[0] + xt * kStride + xk * 8) = rx;
         __syncthreads();
 
-        const int wr = warp_m * 32 + qp * 8 + r;
-        const int xr0 = warp_n * 16 + r;
-        const int xr1 = warp_n * 16 + 8 + r;
+        const int phys_wr = v100_moe_w_row(warp_m * 32 + qp * 8 + r);
+        const int xr0     = warp_n * 16 + r;
+        const int xr1     = warp_n * 16 + 8 + r;
         float c[2][8]{};
         int cur = 0;
         for (int kt = 0; kt < kTiles; ++kt) {
@@ -718,7 +740,7 @@ __global__ __launch_bounds__(256, 2) void grouped_gate_up_prefill_bn32_v100(
             const half* xs = smem.stage.x_s[cur];
 #pragma unroll
             for (int k8 = 0; k8 < kBK; k8 += 8) {
-                const uint4 bv  = *reinterpret_cast<const uint4*>(ws + wr * kStride + k8);
+                const uint4 bv  = *reinterpret_cast<const uint4*>(ws + phys_wr * kStride + k8);
                 const uint4 av0 = *reinterpret_cast<const uint4*>(xs + xr0 * kStride + k8);
                 const uint4 av1 = *reinterpret_cast<const uint4*>(xs + xr1 * kStride + k8);
                 volta_qpn_mma(c[0], av0.x, av0.y, bv.x, bv.y);
@@ -728,8 +750,8 @@ __global__ __launch_bounds__(256, 2) void grouped_gate_up_prefill_bn32_v100(
             }
 
             if (kt + 1 < kTiles) {
-                decode_nvfp4_k32_to_smem(smem.stage.w_s[nxt] + w_row * kStride + w_half * 32, rw,
-                                         rs);
+                decode_nvfp4_k32_to_smem(smem.stage.w_s[nxt] + phys_w_row * kStride + w_half * 32,
+                                         rw, rs);
                 *reinterpret_cast<uint4*>(smem.stage.x_s[nxt] + xt * kStride + xk * 8) = rx;
             }
             __syncthreads();
@@ -857,7 +879,8 @@ __global__ __launch_bounds__(256, 2) void grouped_down_prefill_bn32_v100(
         const int g_w_row      = row_tile * kBM + w_row;
         const auto* w_code_row = weight.codes + std::int64_t(g_w_row) * (I / 2);
         const auto* x_ptr =
-            xt < count ? (a_h2 + std::int64_t(s_packed[xt]) * a_stride) : nullptr;
+            (xt < count && !s_fb[xt]) ? (a_h2 + std::int64_t(s_packed[xt]) * a_stride) : nullptr;
+        const int phys_w_row = v100_moe_w_row(w_row);
 
         auto load_w = [&](int kt, uint4& rw, std::uint16_t& rs) {
             const int g0 = kt * 4 + w_half * 2;
@@ -870,13 +893,13 @@ __global__ __launch_bounds__(256, 2) void grouped_down_prefill_bn32_v100(
         std::uint16_t rs;
         load_w(0, rw, rs);
         uint4 rx = x_ptr ? __ldg(x_ptr + xk) : uint4{};
-        decode_nvfp4_k32_to_smem(smem.stage.w_s[0] + w_row * kStride + w_half * 32, rw, rs);
+        decode_nvfp4_k32_to_smem(smem.stage.w_s[0] + phys_w_row * kStride + w_half * 32, rw, rs);
         *reinterpret_cast<uint4*>(smem.stage.x_s[0] + xt * kStride + xk * 8) = rx;
         __syncthreads();
 
-        const int wr  = warp_m * 32 + qp * 8 + r;
-        const int xr0 = warp_n * 16 + r;
-        const int xr1 = warp_n * 16 + 8 + r;
+        const int phys_wr = v100_moe_w_row(warp_m * 32 + qp * 8 + r);
+        const int xr0     = warp_n * 16 + r;
+        const int xr1     = warp_n * 16 + 8 + r;
         float c[2][8]{};
         int cur = 0;
         for (int kt = 0; kt < kTiles; ++kt) {
@@ -890,7 +913,7 @@ __global__ __launch_bounds__(256, 2) void grouped_down_prefill_bn32_v100(
             const half* xs = smem.stage.x_s[cur];
 #pragma unroll
             for (int k8 = 0; k8 < kBK; k8 += 8) {
-                const uint4 bv  = *reinterpret_cast<const uint4*>(ws + wr * kStride + k8);
+                const uint4 bv  = *reinterpret_cast<const uint4*>(ws + phys_wr * kStride + k8);
                 const uint4 av0 = *reinterpret_cast<const uint4*>(xs + xr0 * kStride + k8);
                 const uint4 av1 = *reinterpret_cast<const uint4*>(xs + xr1 * kStride + k8);
                 volta_qpn_mma(c[0], av0.x, av0.y, bv.x, bv.y);
@@ -900,8 +923,8 @@ __global__ __launch_bounds__(256, 2) void grouped_down_prefill_bn32_v100(
             }
 
             if (kt + 1 < kTiles) {
-                decode_nvfp4_k32_to_smem(smem.stage.w_s[nxt] + w_row * kStride + w_half * 32, rw,
-                                         rs);
+                decode_nvfp4_k32_to_smem(smem.stage.w_s[nxt] + phys_w_row * kStride + w_half * 32,
+                                         rw, rs);
                 *reinterpret_cast<uint4*>(smem.stage.x_s[nxt] + xt * kStride + xk * 8) = rx;
             }
             __syncthreads();
@@ -1021,9 +1044,12 @@ __global__ __launch_bounds__(256, 2) void grouped_gate_up_prefill_bn64_v100(
             w_row < 64 ? (row_tile * 64 + w_row) : (row_tile * 64 + (w_row - 64) + I);
         const auto* w_code_row = weight.codes + std::int64_t(g_w_row) * (H / 2);
         const auto* x_ptr0 =
-            xt0 < count ? (x_h2 + std::int64_t(s_tokens[xt0]) * x_stride) : nullptr;
+            (xt0 < count && !s_fb[xt0]) ? (x_h2 + std::int64_t(s_tokens[xt0]) * x_stride) : nullptr;
         const auto* x_ptr1 =
-            xt1 < count ? (x_h2 + std::int64_t(s_tokens[xt1]) * x_stride) : nullptr;
+            (xt1 < count && !s_fb[xt1]) ? (x_h2 + std::int64_t(s_tokens[xt1]) * x_stride) : nullptr;
+        const int phys_w_row = v100_moe_w_row(w_row);
+        const int phys_wr0   = v100_moe_w_row(warp_m * 64 + qp * 8 + r);
+        const int phys_wr1   = v100_moe_w_row(warp_m * 64 + 32 + qp * 8 + r);
 
         auto load_w = [&](int kt, uint4& rw, std::uint16_t& rs) {
             const int g0 = kt * 4 + w_half * 2;
@@ -1040,7 +1066,7 @@ __global__ __launch_bounds__(256, 2) void grouped_gate_up_prefill_bn64_v100(
 
         float c[2][2][8]{};
         for (int kt = 0; kt < kTiles; ++kt) {
-            decode_nvfp4_k32_to_smem(smem.stage.w_s + w_row * kStride + w_half * 32, rw, rs);
+            decode_nvfp4_k32_to_smem(smem.stage.w_s + phys_w_row * kStride + w_half * 32, rw, rs);
             *reinterpret_cast<uint4*>(smem.stage.x_s + xt0 * kStride + xk0 * 8) = rx0;
             *reinterpret_cast<uint4*>(smem.stage.x_s + xt1 * kStride + xk1 * 8) = rx1;
             __syncthreads();
@@ -1055,11 +1081,8 @@ __global__ __launch_bounds__(256, 2) void grouped_gate_up_prefill_bn64_v100(
 #pragma unroll
             for (int k8 = 0; k8 < kBK; k8 += 8) {
                 uint4 bv[2], av[2];
-#pragma unroll
-                for (int mi = 0; mi < 2; ++mi) {
-                    const int wr = warp_m * 64 + mi * 32 + qp * 8 + r;
-                    bv[mi]       = *reinterpret_cast<const uint4*>(smem.stage.w_s + wr * kStride + k8);
-                }
+                bv[0] = *reinterpret_cast<const uint4*>(smem.stage.w_s + phys_wr0 * kStride + k8);
+                bv[1] = *reinterpret_cast<const uint4*>(smem.stage.w_s + phys_wr1 * kStride + k8);
 #pragma unroll
                 for (int ni = 0; ni < 2; ++ni) {
                     const int xr = warp_n * 16 + ni * 8 + r;
@@ -1201,9 +1224,12 @@ __global__ __launch_bounds__(256, 2) void grouped_down_prefill_bn64_v100(
         const int g_w_row      = row_tile * kBM + w_row;
         const auto* w_code_row = weight.codes + std::int64_t(g_w_row) * (I / 2);
         const auto* x_ptr0 =
-            xt0 < count ? (a_h2 + std::int64_t(s_packed[xt0]) * a_stride) : nullptr;
+            (xt0 < count && !s_fb[xt0]) ? (a_h2 + std::int64_t(s_packed[xt0]) * a_stride) : nullptr;
         const auto* x_ptr1 =
-            xt1 < count ? (a_h2 + std::int64_t(s_packed[xt1]) * a_stride) : nullptr;
+            (xt1 < count && !s_fb[xt1]) ? (a_h2 + std::int64_t(s_packed[xt1]) * a_stride) : nullptr;
+        const int phys_w_row = v100_moe_w_row(w_row);
+        const int phys_wr0   = v100_moe_w_row(warp_m * 64 + qp * 8 + r);
+        const int phys_wr1   = v100_moe_w_row(warp_m * 64 + 32 + qp * 8 + r);
 
         auto load_w = [&](int kt, uint4& rw, std::uint16_t& rs) {
             const int g0 = kt * 4 + w_half * 2;
@@ -1220,7 +1246,7 @@ __global__ __launch_bounds__(256, 2) void grouped_down_prefill_bn64_v100(
 
         float c[2][2][8]{};
         for (int kt = 0; kt < kTiles; ++kt) {
-            decode_nvfp4_k32_to_smem(smem.stage.w_s + w_row * kStride + w_half * 32, rw, rs);
+            decode_nvfp4_k32_to_smem(smem.stage.w_s + phys_w_row * kStride + w_half * 32, rw, rs);
             *reinterpret_cast<uint4*>(smem.stage.x_s + xt0 * kStride + xk0 * 8) = rx0;
             *reinterpret_cast<uint4*>(smem.stage.x_s + xt1 * kStride + xk1 * 8) = rx1;
             __syncthreads();
@@ -1235,11 +1261,8 @@ __global__ __launch_bounds__(256, 2) void grouped_down_prefill_bn64_v100(
 #pragma unroll
             for (int k8 = 0; k8 < kBK; k8 += 8) {
                 uint4 bv[2], av[2];
-#pragma unroll
-                for (int mi = 0; mi < 2; ++mi) {
-                    const int wr = warp_m * 64 + mi * 32 + qp * 8 + r;
-                    bv[mi]       = *reinterpret_cast<const uint4*>(smem.stage.w_s + wr * kStride + k8);
-                }
+                bv[0] = *reinterpret_cast<const uint4*>(smem.stage.w_s + phys_wr0 * kStride + k8);
+                bv[1] = *reinterpret_cast<const uint4*>(smem.stage.w_s + phys_wr1 * kStride + k8);
 #pragma unroll
                 for (int ni = 0; ni < 2; ++ni) {
                     const int xr = warp_n * 16 + ni * 8 + r;
@@ -1372,10 +1395,10 @@ __device__ __forceinline__ float dot_fp8_bf16_k8(float sum, uint2 cw, uint4 xv) 
     return sum;
 }
 
-// Kernel A (65-66 CTAs per 8-token tile):
+// Kernel A (65-73 CTAs per 8-token tile):
 //   blockIdx.x 0..31 : shared_gate_up (VoltaQpn HMMA.884 or RowScale fallback) -> shared_product
 //   blockIdx.x 32..64: 257-row BF16 router -> router.scores[tok * score_rows + row]
-//   blockIdx.x 65    : prepare_bf16_to_fp16 (when tokens > 1) -> x_fp16, x_scale, x_fallback
+//   blockIdx.x 65..65+min(8,tokens)-1: prepare_bf16_to_fp16 (1 CTA/token when tokens > 1)
 template <bool Packed>
 __global__ __launch_bounds__(256, 2) void v100_decode_control_shared_kernel(
     const __nv_bfloat16* __restrict__ x_all, const __nv_bfloat16* __restrict__ control_w,
@@ -1392,23 +1415,29 @@ __global__ __launch_bounds__(256, 2) void v100_decode_control_shared_kernel(
     if (local_tokens <= 0) return;
     const auto* x = x_all + std::int64_t(tok0) * H;
 
-    // Branch 3: Fused prepare_bf16_to_fp16 (1 warp per token in this 8-token chunk).
-    if (int(blockIdx.x) == 65) {
-        if (!x_fp16 || warp >= local_tokens) return;
-        const int g_tok = tok0 + warp;
-        const auto* row = x_all + std::int64_t(g_tok) * H;
+    // Branch 3: Fused single-pass prepare_bf16_to_fp16 (1 CTA per token in this 8-token chunk;
+    // 256 threads x 8 BF16 elements = 2048 -> zero second global read).
+    if (int(blockIdx.x) >= 65) {
+        const int local_t = int(blockIdx.x) - 65;
+        if (!x_fp16 || local_t >= local_tokens) return;
+        const int g_tok   = tok0 + local_t;
+        const auto* row   = x_all + std::int64_t(g_tok) * H;
+        const uint4 pv    = __ldg(reinterpret_cast<const uint4*>(row + tid * 8));
+        const unsigned w[4]{pv.x, pv.y, pv.z, pv.w};
         unsigned largest = 0u;
-        for (int vec = lane; vec < H / 8; vec += 32) {
-            const uint4 pv = __ldg(reinterpret_cast<const uint4*>(row + vec * 8));
-            const unsigned w[4]{pv.x, pv.y, pv.z, pv.w};
 #pragma unroll
-            for (int j = 0; j < 4; ++j) {
-                largest = max(largest, max(w[j] & 0x7fffu, (w[j] >> 16) & 0x7fffu));
-            }
-        }
+        for (int j = 0; j < 4; ++j)
+            largest = max(largest, max(w[j] & 0x7fffu, (w[j] >> 16) & 0x7fffu));
 #pragma unroll
         for (int d = 16; d > 0; d >>= 1)
             largest = max(largest, __shfl_xor_sync(0xffffffffu, largest, d));
+        __shared__ unsigned s_prep_max[kWarps];
+        if (lane == 0) s_prep_max[warp] = largest;
+        __syncthreads();
+        largest = 0u;
+#pragma unroll
+        for (int wi = 0; wi < kWarps; ++wi) largest = max(largest, s_prep_max[wi]);
+
         float scale = 1.0f;
         bool fb     = false;
         if (largest >= 0x7f80u) {
@@ -1419,28 +1448,20 @@ __global__ __launch_bounds__(256, 2) void v100_decode_control_shared_kernel(
             scale             = __uint_as_float(unsigned(shift + 127) << 23);
             if (exp_max + shift > 15 || exp_max + shift < -10) fb = true;
         }
-        if (lane == 0) {
+        if (tid == 0) {
             x_scale[g_tok]    = scale;
             x_fallback[g_tok] = fb ? 1u : 0u;
         }
         if (fb) return;
-        auto* dst = reinterpret_cast<half2*>(x_fp16 + std::int64_t(g_tok) * H);
-        for (int g = lane; g < H / 16; g += 32) {
-            const uint4 p0 = __ldg(reinterpret_cast<const uint4*>(row + g * 16));
-            const uint4 p1 = __ldg(reinterpret_cast<const uint4*>(row + g * 16 + 8));
-            const auto* v0 = reinterpret_cast<const __nv_bfloat16*>(&p0);
-            const auto* v1 = reinterpret_cast<const __nv_bfloat16*>(&p1);
-            __align__(16) half2 o0[4], o1[4];
+        const auto* v0 = reinterpret_cast<const __nv_bfloat16*>(&pv);
+        __align__(16) half2 o0[4];
 #pragma unroll
-            for (int j = 0; j < 4; ++j) {
-                o0[j] = __floats2half2_rn(__bfloat162float(v0[j]) * scale,
-                                          __bfloat162float(v0[j + 4]) * scale);
-                o1[j] = __floats2half2_rn(__bfloat162float(v1[j]) * scale,
-                                          __bfloat162float(v1[j + 4]) * scale);
-            }
-            common::store_vec(dst + g * 8, *reinterpret_cast<const uint4*>(o0));
-            common::store_vec(dst + g * 8 + 4, *reinterpret_cast<const uint4*>(o1));
+        for (int j = 0; j < 4; ++j) {
+            o0[j] = __floats2half2_rn(__bfloat162float(v0[j]) * scale,
+                                      __bfloat162float(v0[j + 4]) * scale);
         }
+        auto* dst = reinterpret_cast<half2*>(x_fp16 + std::int64_t(g_tok) * H);
+        common::store_vec(dst + tid * 4, *reinterpret_cast<const uint4*>(o0));
         return;
     }
 
@@ -1530,7 +1551,7 @@ __global__ __launch_bounds__(256, 2) void v100_decode_control_shared_kernel(
         for (int i = 0; i < 8; ++i) {
             const int token = (i & 2) | ((lane & 16) ? 4 : 0) | (lane & 1);
             const int col   = (i & 1) | (lane & 2) | ((i >> 2) << 2);
-            partial[warp][token * 32 + qp * 8 + col] = c[i];
+            partial[warp][token * 32 + v100_moe_pcol32(token, qp * 8 + col)] = c[i];
         }
         if (qp == 0) s_max[warp][r] = tok_max;
         __syncthreads();
@@ -1545,33 +1566,41 @@ __global__ __launch_bounds__(256, 2) void v100_decode_control_shared_kernel(
             if (fb) thread_fb = true;
         }
         for (int e = tid; e < local_tokens * 32; e += kThreads) {
-            float value = 0.0f;
+            const int tok_e = e >> 5;
+            const int loc_e = e & 31;
+            const int pe    = tok_e * 32 + v100_moe_pcol32(tok_e, loc_e);
+            float value     = 0.0f;
 #pragma unroll
-            for (int w = 0; w < kWarps; ++w) value += partial[w][e];
-            const int row = volta_qpn_row<true>(e & 31, 2 * I);
-            partial[0][e] = value * 256.0f * volta_weight_factor(shared_gu, row);
+            for (int w = 0; w < kWarps; ++w) value += partial[w][pe];
+            const int row  = volta_qpn_row<true>(loc_e, 2 * I);
+            partial[0][pe] = value * 256.0f * volta_weight_factor(shared_gu, row);
         }
         const bool any_fb = __syncthreads_or(thread_fb) != 0;
         if (__builtin_expect(any_fb, false)) {
             for (int e = warp; e < local_tokens * 32; e += kWarps) {
-                if (!s_tok_fb[e >> 5]) continue;
-                const int row  = volta_qpn_row<true>(e & 31, 2 * I);
-                const auto* xt = x + std::int64_t(e >> 5) * H;
-                float value    = 0.0f;
+                const int tok_e = e >> 5;
+                if (!s_tok_fb[tok_e]) continue;
+                const int loc_e = e & 31;
+                const int row   = volta_qpn_row<true>(loc_e, 2 * I);
+                const auto* xt  = x + std::int64_t(tok_e) * H;
+                float value     = 0.0f;
                 for (int k = lane; k < H; k += 32)
                     value = fmaf(__bfloat162float(xt[k]), volta_weight(shared_gu, row, k), value);
                 value = common::warp_reduce_sum(value) * volta_weight_factor(shared_gu, row);
-                if (lane == 0) partial[0][e] = value;
+                if (lane == 0) partial[0][tok_e * 32 + v100_moe_pcol32(tok_e, loc_e)] = value;
             }
             __syncthreads();
         }
         for (int e = tid; e < local_tokens * 32; e += kThreads) {
             const int local = e & 31;
             if (local < 16) {
-                const int token = tok0 + (e >> 5);
+                const int tok_e = e >> 5;
+                const int token = tok0 + tok_e;
                 const int row   = int(blockIdx.x) * 16 + local;
+                const int ge    = tok_e * 32 + v100_moe_pcol32(tok_e, local);
+                const int ue    = tok_e * 32 + v100_moe_pcol32(tok_e, local + 16);
                 shared_prod[std::int64_t(token) * I + row] =
-                    __float2bfloat16_rn(common::silu(partial[0][e]) * partial[0][e + 16]);
+                    __float2bfloat16_rn(common::silu(partial[0][ge]) * partial[0][ue]);
             }
         }
     } else {
@@ -1615,7 +1644,7 @@ __global__ __launch_bounds__(256, 2) void v100_decode_control_shared_kernel(
 //   blockIdx.x 0..63: shared_down (VoltaQpn HMMA.884 or RowScale fallback) -> shared_output
 //                     + zero routed_sum (eliminates cudaMemsetAsync)
 //   blockIdx.x 64   : fused select_experts<FixedIndices=true> + group_small (when tokens > 1)
-template <bool Packed>
+template <bool Packed, bool SmallM>
 __global__ __launch_bounds__(256, 2) void v100_decode_select_group_shared_down_kernel(
     const __nv_bfloat16* __restrict__ shared_prod_all, VoltaPackedFp8 shared_dn,
     __nv_bfloat16* __restrict__ shared_out, float* __restrict__ routed_sum,
@@ -1629,39 +1658,70 @@ __global__ __launch_bounds__(256, 2) void v100_decode_select_group_shared_down_k
     const int warp         = tid >> 5;
     const int lane         = tid & 31;
 
+    union alignas(16) {
+        struct {
+            float partial[kWarps][8 * 32];
+            unsigned s_max[kWarps][8];
+            std::uint8_t s_tok_fb[8];
+        } dn;
+        struct {
+            float logits[kWarps][K];
+            int counts[E];
+            int scan[E / 32];
+            int ranks[SmallM ? 1 : (K * kSingleBlock)];
+        } sel;
+    } __shared__ smem;
+
     // Branch 2: Fused select_experts (register bitonic sort) + group_small in 1 CTA.
     if (int(blockIdx.x) == 64) {
         if (blockIdx.y != 0) return;
-        __shared__ float logits[kWarps][K];
         for (int t = warp; t < tokens; t += kWarps) {
             routing::select_experts<Shape, true>(
                 scores + std::int64_t(t) * Shape::score_rows, ids + std::int64_t(t) * K,
-                alpha + std::int64_t(t) * K, beta + t, logits[warp], validity.contains(t));
+                alpha + std::int64_t(t) * K, beta + t, smem.sel.logits[warp], validity.contains(t));
         }
         if (tokens <= 1 || subset == ExpertSubsetKind::None) return;
         __syncthreads();
 
-        __shared__ int counts[E], scan[E / 32], ranks[K * kSingleBlock];
         const int assignments = K * tokens;
-        counts[tid]           = 0;
+        smem.sel.counts[tid]  = 0;
         if (prod_max) {
             for (int a = tid; a < assignments; a += E) prod_max[a] = 0u;
         }
         __syncthreads();
-        for (int a = tid; a < assignments; a += E) {
-            const int token  = a / K;
-            const int expert = validity.contains(token) ? ids[a] : -1;
-            ranks[a]         = expert_active(subset, mask, gate_up_bank, down_bank, expert)
-                                   ? atomicAdd(counts + expert, 1)
-                                   : -1;
-        }
-        __syncthreads();
-        v100::publish_groups<E>(groups, counts[tid], 8, scan);
-        __syncthreads();
-        for (int a = tid; a < assignments; a += E) {
-            if (ranks[a] >= 0) {
-                const int expert                                      = ids[a];
-                groups.assignments[groups.offsets[expert] + ranks[a]] = a;
+        if constexpr (SmallM) {
+            int my_rank   = -1;
+            int my_expert = -1;
+            if (tid < assignments) {
+                const int token = tid / K;
+                my_expert       = validity.contains(token) ? ids[tid] : -1;
+                my_rank         = expert_active(subset, mask, gate_up_bank, down_bank, my_expert)
+                                      ? atomicAdd(smem.sel.counts + my_expert, 1)
+                                      : -1;
+            }
+            __syncthreads();
+            v100::publish_groups<E>(groups, smem.sel.counts[tid], 8, smem.sel.scan);
+            __syncthreads();
+            if (my_rank >= 0) {
+                groups.assignments[groups.offsets[my_expert] + my_rank] = tid;
+            }
+        } else {
+            for (int a = tid; a < assignments; a += E) {
+                const int token  = a / K;
+                const int expert = validity.contains(token) ? ids[a] : -1;
+                smem.sel.ranks[a] =
+                    expert_active(subset, mask, gate_up_bank, down_bank, expert)
+                        ? atomicAdd(smem.sel.counts + expert, 1)
+                        : -1;
+            }
+            __syncthreads();
+            v100::publish_groups<E>(groups, smem.sel.counts[tid], 8, smem.sel.scan);
+            __syncthreads();
+            for (int a = tid; a < assignments; a += E) {
+                if (smem.sel.ranks[a] >= 0) {
+                    const int expert = ids[a];
+                    groups.assignments[groups.offsets[expert] + smem.sel.ranks[a]] = a;
+                }
             }
         }
         return;
@@ -1674,10 +1734,6 @@ __global__ __launch_bounds__(256, 2) void v100_decode_select_group_shared_down_k
 
     // Branch 1: Shared expert down (64 CTAs x 32 rows = 2048 rows) + zero routed_sum.
     if constexpr (Packed) {
-        __shared__ float partial[kWarps][8 * 32];
-        __shared__ unsigned s_max[kWarps][8];
-        __shared__ std::uint8_t s_tok_fb[8];
-
         const int qp       = (lane >> 2) & 3;
         const int r        = (lane & 3) + ((lane & 16) ? 4 : 0);
         const int weight_r = int(blockIdx.x) * 32 + qp * 8 + r;
@@ -1716,46 +1772,55 @@ __global__ __launch_bounds__(256, 2) void v100_decode_select_group_shared_down_k
         for (int i = 0; i < 8; ++i) {
             const int token = (i & 2) | ((lane & 16) ? 4 : 0) | (lane & 1);
             const int col   = (i & 1) | (lane & 2) | ((i >> 2) << 2);
-            partial[warp][token * 32 + qp * 8 + col] = c[i];
+            smem.dn.partial[warp][token * 32 + v100_moe_pcol32(token, qp * 8 + col)] = c[i];
         }
-        if (qp == 0) s_max[warp][r] = tok_max;
+        if (qp == 0) smem.dn.s_max[warp][r] = tok_max;
         __syncthreads();
 
         bool thread_fb = false;
         if (tid < local_tokens) {
             unsigned mx = 0u;
 #pragma unroll
-            for (int w = 0; w < kWarps; ++w) mx = max(mx, s_max[w][tid]);
-            const bool fb = (mx >= 0x4700u) || (mx != 0u && mx < 0x3d80u);
-            s_tok_fb[tid] = fb ? 1u : 0u;
+            for (int w = 0; w < kWarps; ++w) mx = max(mx, smem.dn.s_max[w][tid]);
+            const bool fb      = (mx >= 0x4700u) || (mx != 0u && mx < 0x3d80u);
+            smem.dn.s_tok_fb[tid] = fb ? 1u : 0u;
             if (fb) thread_fb = true;
         }
         for (int e = tid; e < local_tokens * 32; e += kThreads) {
-            float value = 0.0f;
+            const int tok_e = e >> 5;
+            const int loc_e = e & 31;
+            const int pe    = tok_e * 32 + v100_moe_pcol32(tok_e, loc_e);
+            float value     = 0.0f;
 #pragma unroll
-            for (int w = 0; w < kWarps; ++w) value += partial[w][e];
-            const int row = int(blockIdx.x) * 32 + (e & 31);
-            partial[0][e] = value * 256.0f * volta_weight_factor(shared_dn, row);
+            for (int w = 0; w < kWarps; ++w) value += smem.dn.partial[w][pe];
+            const int row         = int(blockIdx.x) * 32 + loc_e;
+            smem.dn.partial[0][pe] = value * 256.0f * volta_weight_factor(shared_dn, row);
         }
         const bool any_fb = __syncthreads_or(thread_fb) != 0;
         if (__builtin_expect(any_fb, false)) {
             for (int e = warp; e < local_tokens * 32; e += kWarps) {
-                if (!s_tok_fb[e >> 5]) continue;
-                const int row  = int(blockIdx.x) * 32 + (e & 31);
-                const auto* xt = x + std::int64_t(e >> 5) * I;
-                float value    = 0.0f;
+                const int tok_e = e >> 5;
+                if (!smem.dn.s_tok_fb[tok_e]) continue;
+                const int loc_e = e & 31;
+                const int row   = int(blockIdx.x) * 32 + loc_e;
+                const auto* xt  = x + std::int64_t(tok_e) * I;
+                float value     = 0.0f;
                 for (int k = lane; k < I; k += 32)
                     value = fmaf(__bfloat162float(xt[k]), volta_weight(shared_dn, row, k), value);
                 value = common::warp_reduce_sum(value) * volta_weight_factor(shared_dn, row);
-                if (lane == 0) partial[0][e] = value;
+                if (lane == 0)
+                    smem.dn.partial[0][tok_e * 32 + v100_moe_pcol32(tok_e, loc_e)] = value;
             }
             __syncthreads();
         }
         for (int e = tid; e < local_tokens * 32; e += kThreads) {
-            const int token        = tok0 + (e >> 5);
-            const int row          = int(blockIdx.x) * 32 + (e & 31);
+            const int tok_e        = e >> 5;
+            const int loc_e        = e & 31;
+            const int token        = tok0 + tok_e;
+            const int row          = int(blockIdx.x) * 32 + loc_e;
             const std::int64_t idx = std::int64_t(token) * H + row;
-            shared_out[idx]        = __float2bfloat16_rn(partial[0][e]);
+            shared_out[idx] =
+                __float2bfloat16_rn(smem.dn.partial[0][tok_e * 32 + v100_moe_pcol32(tok_e, loc_e)]);
             if (routed_sum) routed_sum[idx] = 0.0f;
         }
     } else {
@@ -1825,7 +1890,8 @@ bool launch_decode_control_shared(const Tensor& x, const MoeWeights& weights,
     const VoltaPackedFp8 gu_op{fp8_a16_operands(x, gu)};
     const VoltaPackedFp8 dn_op{fp8_a16_operands(storage.shared_product, dn)};
 
-    const dim3 grid_a(tokens > 1 ? 66u : 65u, static_cast<unsigned>(tok_blocks));
+    const unsigned prep_ctas = tokens > 1 ? static_cast<unsigned>(std::min(8, tokens)) : 0u;
+    const dim3 grid_a(65u + prep_ctas, static_cast<unsigned>(tok_blocks));
     if (gu_packed) {
         v100_decode_control_shared_kernel<true><<<grid_a, 256, 0, stream>>>(
             static_cast<const __nv_bfloat16*>(x.data),
@@ -1847,22 +1913,26 @@ bool launch_decode_control_shared(const Tensor& x, const MoeWeights& weights,
     unsigned* prod_max = (tokens > 1 && subset.kind != ExpertSubsetKind::None)
                              ? reinterpret_cast<unsigned*>(storage.product_scale)
                              : nullptr;
+    const auto launch_b = [&]<bool Packed, bool SmallM>() {
+        v100_decode_select_group_shared_down_kernel<Packed, SmallM><<<grid_b, 256, 0, stream>>>(
+            static_cast<const __nv_bfloat16*>(storage.shared_product.data), dn_op,
+            static_cast<__nv_bfloat16*>(storage.shared_output.data), routed_sum, prod_max,
+            router.scores, static_cast<int*>(routes.ids.data),
+            static_cast<float*>(routes.coefficients.data), static_cast<float*>(coefficient.data),
+            subset.kind, static_cast<const int*>(subset.mask.data), weights.routed.bank.gate_up,
+            weights.routed.bank.down, validity, storage.experts.groups, tokens);
+    };
+    const bool small_m = tokens <= 32;
     if (dn_packed) {
-        v100_decode_select_group_shared_down_kernel<true><<<grid_b, 256, 0, stream>>>(
-            static_cast<const __nv_bfloat16*>(storage.shared_product.data), dn_op,
-            static_cast<__nv_bfloat16*>(storage.shared_output.data), routed_sum, prod_max,
-            router.scores, static_cast<int*>(routes.ids.data),
-            static_cast<float*>(routes.coefficients.data), static_cast<float*>(coefficient.data),
-            subset.kind, static_cast<const int*>(subset.mask.data), weights.routed.bank.gate_up,
-            weights.routed.bank.down, validity, storage.experts.groups, tokens);
+        if (small_m)
+            launch_b.template operator()<true, true>();
+        else
+            launch_b.template operator()<true, false>();
     } else {
-        v100_decode_select_group_shared_down_kernel<false><<<grid_b, 256, 0, stream>>>(
-            static_cast<const __nv_bfloat16*>(storage.shared_product.data), dn_op,
-            static_cast<__nv_bfloat16*>(storage.shared_output.data), routed_sum, prod_max,
-            router.scores, static_cast<int*>(routes.ids.data),
-            static_cast<float*>(routes.coefficients.data), static_cast<float*>(coefficient.data),
-            subset.kind, static_cast<const int*>(subset.mask.data), weights.routed.bank.gate_up,
-            weights.routed.bank.down, validity, storage.experts.groups, tokens);
+        if (small_m)
+            launch_b.template operator()<false, true>();
+        else
+            launch_b.template operator()<false, false>();
     }
     CUDA_CHECK(cudaGetLastError());
     return true;
@@ -2008,7 +2078,8 @@ void launch(const Tensor& x, const SwiGLUProfile&, const CudaSwiGLUExperts& expe
         destination, mode,
         [&](auto output) {
             const int elements = tokens * H;
-            finish_routed_shared<<<(elements / 4 + 255) / 256, 256, 0, stream>>>(
+            const int threads  = elements <= 32768 ? 64 : 256;
+            finish_routed_shared<<<(elements / 4 + threads - 1) / threads, threads, 0, stream>>>(
                 s.experts.routed_sum, shared_out, shared_beta, output, elements);
         },
         validity);

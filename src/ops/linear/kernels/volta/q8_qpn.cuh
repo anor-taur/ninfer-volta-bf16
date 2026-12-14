@@ -97,11 +97,9 @@ volta_q8_qpn_kernel(Q8LinearOperands p, const uint4* __restrict__ gm_x, Output o
                     half2 bv_h[4];
 #pragma unroll
                     for (int j = 0; j < 4; ++j) {
-                        const std::uint32_t src = (j < 2) ? w0 : w1;
-                        const int shift         = (j & 1) * 16;
+                        const std::uint32_t src  = (j < 2) ? w0 : w1;
                         const std::uint32_t bits =
-                            (((src >> shift) & 0xffu) | (((src >> shift) & 0xff00u) << 8)) |
-                            0x64006400u;
+                            __byte_perm(src, 0x64646464u, (j & 1) ? 0x4342u : 0x4140u);
                         bv_h[j] =
                             __hmul2(__hsub2(*reinterpret_cast<const half2*>(&bits), bias), sc2);
                     }
@@ -197,11 +195,9 @@ volta_q8_qpn_kernel(Q8LinearOperands p, const uint4* __restrict__ gm_x, Output o
                     half2 bv_h[4];
 #pragma unroll
                     for (int j = 0; j < 4; ++j) {
-                        const std::uint32_t src = (j < 2) ? w0 : w1;
-                        const int shift         = (j & 1) * 16;
+                        const std::uint32_t src  = (j < 2) ? w0 : w1;
                         const std::uint32_t bits =
-                            (((src >> shift) & 0xffu) | (((src >> shift) & 0xff00u) << 8)) |
-                            0x64006400u;
+                            __byte_perm(src, 0x64646464u, (j & 1) ? 0x4342u : 0x4140u);
                         bv_h[j] =
                             __hmul2(__hsub2(*reinterpret_cast<const half2*>(&bits), bias), sc2);
                     }
@@ -256,7 +252,8 @@ volta_q8_qpn_kernel(Q8LinearOperands p, const uint4* __restrict__ gm_x, Output o
         for (int i = 0; i < 8; ++i) {
             const int token = (i & 2) | ((lane & 16) ? 4 : 0) | (lane & 1);
             const int cl    = (i & 1) | (lane & 2) | ((i >> 2) << 2);
-            cs[warp][(tile * kRowsTile + token) * kColsPerCta + qp * 8 + cl] = c[tile][i];
+            const int ltok  = tile * kRowsTile + token;
+            cs[warp][ltok * kColsPerCta + volta_qpn_partial_col(ltok, qp * 8 + cl)] = c[tile][i];
         }
     }
     __syncthreads();
@@ -267,11 +264,13 @@ volta_q8_qpn_kernel(Q8LinearOperands p, const uint4* __restrict__ gm_x, Output o
             const int local = e & 15;
             const int row   = static_cast<int>(blockIdx.x) * 16 + local;
             if (row < p.rows / 2) {
+                const int ge = token * kColsPerCta + volta_qpn_partial_col(token, local);
+                const int ue = token * kColsPerCta + volta_qpn_partial_col(token, local + 16);
                 float gate = 0.0f, up = 0.0f;
 #pragma unroll
                 for (int w = 0; w < SplitK; ++w) {
-                    gate += cs[w][token * kColsPerCta + local];
-                    up += cs[w][token * kColsPerCta + local + 16];
+                    gate += cs[w][ge];
+                    up += cs[w][ue];
                 }
                 epilogue.apply_pair(output, row, token_offset + token, gate, up);
             }
@@ -282,9 +281,10 @@ volta_q8_qpn_kernel(Q8LinearOperands p, const uint4* __restrict__ gm_x, Output o
             const int local = e % kColsPerCta;
             const int row   = static_cast<int>(blockIdx.x) * kColsPerCta + local;
             if (row < p.rows) {
-                float val = 0.0f;
+                const int pe = token * kColsPerCta + volta_qpn_partial_col(token, local);
+                float val    = 0.0f;
 #pragma unroll
-                for (int w = 0; w < SplitK; ++w) val += cs[w][e];
+                for (int w = 0; w < SplitK; ++w) val += cs[w][pe];
                 output.store(row, token_offset + token,
                              epilogue.apply(row, token_offset + token, val));
             }

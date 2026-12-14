@@ -54,12 +54,14 @@ void dispatch_prepared_small(Operands p, Output output, Epilogue epilogue,
                             constexpr int kSplitK     = 4;
                             const unsigned row_blocks = static_cast<unsigned>((p.rows + 31) / 32);
                             auto* split_max           = static_cast<unsigned*>(scratch.metadata);
+                            const unsigned tok_blocks =
+                                static_cast<unsigned>((p.tokens + 3) / 4);
                             volta_direct_qpn_splitk<4, kSplitK>
                                 <<<dim3(row_blocks, 1, kSplitK), 4 * 32, 0, stream>>>(
                                     p, scratch.results, split_max);
                             volta_direct_qpn_splitk_reduce<kSplitK>
-                                <<<row_blocks, 256, 0, stream>>>(p, scratch.results, split_max,
-                                                                 output, epilogue);
+                                <<<dim3(row_blocks, tok_blocks), 128, 0, stream>>>(
+                                    p, scratch.results, split_max, output, epilogue);
                             return;
                         }
                     }

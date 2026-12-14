@@ -2,6 +2,7 @@
 #include "core/startup.h"
 
 #include <algorithm>
+#include <cstring>
 #include <type_traits>
 
 namespace ninfer::models::qwen4::detail {
@@ -34,17 +35,76 @@ RankProgramImpl::RankProgramImpl(const execution::Parameters& p, ExecutionPlan p
     if (binding.group) parallel.emplace(binding);
     if (parameters.profile->local.size != (parallel ? parallel->size() : 1))
         throw std::logic_error("Qwen4 Program communication differs from its weight partition");
+#if NINFER_TARGET_V100
+    if (resources.has_replay() && parameters.draft) {
+        const auto max_rows         = static_cast<std::size_t>(shape.max_concurrency);
+        const std::size_t off_bytes = max_rows * sizeof(std::int64_t);
+        const std::size_t col_bytes = max_rows * sizeof(std::int32_t);
+        const auto align64          = [](std::size_t n) { return (n + 63U) & ~std::size_t(63U); };
+        gdn_fold_dst_offset_        = align64(off_bytes);
+        gdn_fold_col_offset_        = align64(gdn_fold_dst_offset_ + off_bytes);
+        const std::size_t total     = gdn_fold_col_offset_ + align64(col_bytes);
+        gdn_fold_meta_              = DeviceBuffer(device.device(), total);
+        gdn_fold_host_meta_         = PinnedHostBuffer(total);
+        std::memset(gdn_fold_host_meta_.data(), 0, total);
+        auto* base                  = static_cast<std::byte*>(gdn_fold_meta_.data());
+        gdn_fold_source_offsets_    = Tensor({base, off_bytes, device.device()}, DType::I64,
+                                             {static_cast<std::int32_t>(max_rows)});
+        gdn_fold_destination_offsets_ =
+            Tensor({base + gdn_fold_dst_offset_, off_bytes, device.device()}, DType::I64,
+                   {static_cast<std::int32_t>(max_rows)});
+        gdn_fold_accepted_columns_ =
+            Tensor({base + gdn_fold_col_offset_, col_bytes, device.device()}, DType::I32,
+                   {static_cast<std::int32_t>(max_rows)});
+        try {
+            device.bind_to_current_thread();
+            int least = 0, greatest = 0;
+            CUDA_CHECK(cudaDeviceGetStreamPriorityRange(&least, &greatest));
+            CUDA_CHECK(
+                cudaStreamCreateWithPriority(&gdn_fold_stream_, cudaStreamNonBlocking, least));
+            CUDA_CHECK(cudaEventCreateWithFlags(&gdn_fold_ready_, cudaEventDisableTiming));
+            CUDA_CHECK(cudaEventCreateWithFlags(&gdn_fold_done_, cudaEventDisableTiming));
+        } catch (...) {
+            device.bind_to_current_thread_noexcept();
+            if (gdn_fold_done_) (void)cudaEventDestroy(gdn_fold_done_);
+            if (gdn_fold_ready_) (void)cudaEventDestroy(gdn_fold_ready_);
+            if (gdn_fold_stream_) (void)cudaStreamDestroy(gdn_fold_stream_);
+            gdn_fold_done_   = nullptr;
+            gdn_fold_ready_  = nullptr;
+            gdn_fold_stream_ = nullptr;
+            throw;
+        }
+    }
+#endif
 }
 
 RankProgramImpl::~RankProgramImpl() {
     try {
         drain();
     } catch (const std::logic_error&) { std::terminate(); } catch (...) {
+#if NINFER_TARGET_V100
+        device.bind_to_current_thread_noexcept();
+        if (gdn_fold_stream_) (void)cudaStreamSynchronize(gdn_fold_stream_);
+#endif
     }
     graphs.reset();
+#if NINFER_TARGET_V100
+    device.bind_to_current_thread_noexcept();
+    if (gdn_fold_done_) (void)cudaEventDestroy(gdn_fold_done_);
+    if (gdn_fold_ready_) (void)cudaEventDestroy(gdn_fold_ready_);
+    if (gdn_fold_stream_) (void)cudaStreamDestroy(gdn_fold_stream_);
+#endif
     for (auto& resident : bindings)
         if (resident) retire_vision(*resident);
 }
+
+#if NINFER_TARGET_V100
+void RankProgramImpl::wait_gdn_fold(cudaStream_t stream, bool clear_pending) {
+    if (!gdn_fold_pending_) return;
+    CUDA_CHECK(cudaStreamWaitEvent(stream, gdn_fold_done_, 0));
+    if (clear_pending) gdn_fold_pending_ = false;
+}
+#endif
 
 ResidentBinding& RankProgramImpl::binding(runtime::ResidencyId residency) {
     if (residency.lane.value >= shape.max_concurrency)

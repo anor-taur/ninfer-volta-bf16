@@ -75,10 +75,17 @@ void launch_scoring_window(Arguments a, IndexerPlan plan, IndexerWindowPlan wind
             4 * kIndexerPartition * sizeof(float) +
             2 * kIndexerStageKeys<kIndexHeadDim> * kIndexHeadDim * sizeof(__nv_bfloat16);
         const int shared = common::prepare_shared<bytes, kernel, true>();
-        const int splits = plan.patch_nodes ? 2 : 1;
+        const int splits  = plan.patch_nodes ? 2 : 1;
+        const int per_row = (a.width + 3) / 4;
+        const int groups  = per_row * a.batch;
         for (int split = 0; split < splits; ++split) {
-            const int first_part = split * a.partitions / splits;
-            kernel<<<window.score_workers / splits, 256, shared, stream>>>(a, first_part);
+            const int lo      = split * a.partitions / splits;
+            const int hi      = (split + 1) * a.partitions / splits;
+            const int workers = (hi - lo) * groups;
+            if (workers > 0)
+                kernel<<<workers, 256, shared, stream>>>(a, lo);
+            else
+                indexer_idle_kernel<<<1, 1, 0, stream>>>();
         }
         launch_merge(a, stream);
         return;

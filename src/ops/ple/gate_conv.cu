@@ -56,6 +56,7 @@ __global__
 __launch_bounds__(Block) void gate_conv_kernel(const __grid_constant__ FusedArguments a) {
     constexpr int items    = (H + Block * Width - 1) / (Block * Width);
     constexpr int channels = H * kStreams;
+    static_assert(kHistory == 9);
     using Vec              = common::Bf16Vector<Width>;
 #if NINFER_TARGET_V100
     __shared__ __align__(16) __nv_bfloat16 recent[Cluster * H];
@@ -272,9 +273,115 @@ __launch_bounds__(Block) void gate_conv_kernel(const __grid_constant__ FusedArgu
 #endif
 }
 
+#if NINFER_TARGET_V100
+// Dilation-3 parallel record-only kernel for V100: splits the 8-token window into 3 independent
+// chains (0->3->6, 1->4->7, 2->5) via blockIdx.z, tripling CTA count (4 -> 12) while shrinking
+// shared memory from 32,916 B (>32 KiB carveout switch) down to 8,340 B (2*H recent columns).
+template <int H, int Width, int Block>
+__global__ __launch_bounds__(Block) void gate_conv_record_v100_kernel(
+    const __grid_constant__ FusedArguments a) {
+    constexpr int items    = (H + Block * Width - 1) / (Block * Width);
+    constexpr int channels = H * kStreams;
+    static_assert(kHistory == 9);
+    using Vec              = common::Bf16Vector<Width>;
+    __shared__ __align__(16) __nv_bfloat16 recent[2 * H];
+    __shared__ float sums[Block / 32], inverse;
+
+    const int s     = int(blockIdx.x);
+    const int b     = int(blockIdx.y);
+    const int chain = int(blockIdx.z); // 0, 1, 2
+    const auto& g   = a.gate;
+    const int count = g.valid[b];
+
+    const auto* history = count ? a.history + a.source[b] / 2 + s * H : nullptr;
+
+    for (int step = 0, t = chain; t < g.tokens; ++step, t += 3) {
+        const auto base = (std::int64_t(b) * g.tokens + t) * channels + s * H;
+        Vec gated[items], current_n[items], values[items]{};
+        float yy = 0.f;
+        if (t < count) {
+            gate_column<H, Block, Width>(g, b, t, s, base, [&](int i, int d, Vec u, Vec n) {
+                gated[i]     = u;
+                current_n[i] = n;
+                if (step < 2) n.store(recent + step * H + d);
+                if (g.records)
+                    n.store(g.records + b * g.record_batch +
+                            (std::int64_t(g.offsets[b]) + t) * g.record_token + s * H + d);
+            });
+#pragma unroll
+            for (int i = 0; i < items; ++i) {
+                const int d = (threadIdx.x + i * Block) * Width;
+                if (d >= H) continue;
+                float conv[Width]{};
+#pragma unroll
+                for (int tap = 0; tap < 4; ++tap) {
+                    Vec n;
+                    if (tap == 3) {
+                        n = current_n[i];
+                    } else {
+                        const int pos = t - kHistory + 3 * tap;
+                        if (pos < 0)
+                            n = Vec::load(history + (pos + kHistory) * channels + d);
+                        else
+                            n = Vec::load(recent + (step - (3 - tap)) * H + d);
+                    }
+                    const auto w = Vec::load(a.kernel + tap * channels + s * H + d);
+#pragma unroll
+                    for (int j = 0; j < Width; ++j)
+                        conv[j] = fmaf(__bfloat162float(w.word[j]), __bfloat162float(n.word[j]),
+                                       conv[j]);
+                }
+                const auto h = Vec::load(g.residual + base + d);
+#pragma unroll
+                for (int j = 0; j < Width; ++j) {
+                    values[i].word[j] = __float2bfloat16_rn(__bfloat162float(h.word[j]) +
+                                                             __bfloat162float(gated[i].word[j]) +
+                                                             common::silu(conv[j]));
+                    const float y = __bfloat162float(values[i].word[j]);
+                    yy            = fmaf(y, y, yy);
+                }
+            }
+            if (a.normalized) {
+                yy = common::block_reduce_sum<Block>(yy, sums);
+                if (threadIdx.x == 0) inverse = rsqrtf(yy / H + a.epsilon);
+                __syncthreads();
+            }
+        }
+#pragma unroll
+        for (int i = 0; i < items; ++i) {
+            const int d = (threadIdx.x + i * Block) * Width;
+            if (d >= H) continue;
+            values[i].store(a.updated + base + d);
+            if (a.normalized) {
+                Vec z{};
+                if (t < count) {
+                    const auto w = Vec::load(a.weight + s * H + d);
+#pragma unroll
+                    for (int j = 0; j < Width; ++j)
+                        z.word[j] =
+                            __float2bfloat16_rn(__bfloat162float(values[i].word[j]) * inverse *
+                                                (1.f + __bfloat162float(w.word[j])));
+                }
+                z.store(a.normalized + base + d);
+            }
+        }
+        if (t + 3 < g.tokens) __syncthreads();
+    }
+}
+#endif
+
 template <int H, int Width, int Cluster, int Block>
 void launch_window(const FusedArguments& a, cudaStream_t stream) {
 #if NINFER_TARGET_V100
+    if constexpr (Cluster > 1) {
+        if (!a.after) {
+            const unsigned chains = static_cast<unsigned>(std::min(3, a.gate.tokens));
+            const dim3 grid(kStreams, a.gate.batch, chains);
+            gate_conv_record_v100_kernel<H, Width, Block><<<grid, Block, 0, stream>>>(a);
+            CUDA_CHECK(cudaGetLastError());
+            return;
+        }
+    }
     const dim3 grid(kStreams, a.gate.batch);
     gate_conv_kernel<H, Width, Cluster, Block><<<grid, Block, 0, stream>>>(a);
     CUDA_CHECK(cudaGetLastError());

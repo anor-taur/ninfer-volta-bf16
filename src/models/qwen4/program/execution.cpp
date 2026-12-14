@@ -368,6 +368,9 @@ void RankProgramImpl::prepare_main() {
         }
         return;
     }
+#if NINFER_TARGET_V100
+    wait_gdn_fold(cuda.stream());
+#endif
     if (!f.sequence) gpu_timer.begin_target();
     const auto records = f.sequence ? Resources::MainRecords{} : resources.main_records(t, batch);
     const execution::TextExecution execution{resources.workspace,

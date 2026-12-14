@@ -9,8 +9,12 @@ void RankProgramImpl::start(runtime::ExecutionRequest<ExecutionTypes>&& request)
     if (request.ticket.frame.kind == runtime::FrameKind::Context) {
         if (context) throw std::logic_error("Qwen4 context frame is occupied");
         context.emplace(ContextFrame{std::move(request), false});
-        resources.context_actions->submit(
-            local_actions(context->request.work.actions, parameters.profile->local.rank));
+        const auto& actions =
+            local_actions(context->request.work.actions, parameters.profile->local.rank);
+#if NINFER_TARGET_V100
+        if (!actions.operations.empty()) wait_gdn_fold(device.transfer_stream(), false);
+#endif
+        resources.context_actions->submit(actions);
         advance_context();
         return;
     }
@@ -57,8 +61,11 @@ void RankProgramImpl::start(runtime::ExecutionRequest<ExecutionTypes>&& request)
                                                 : -1);
         }
     }
-    resources.compute_actions->submit(
-        local_actions(f.request.work.actions, parameters.profile->local.rank));
+    const auto& work_actions = local_actions(f.request.work.actions, parameters.profile->local.rank);
+#if NINFER_TARGET_V100
+    if (!work_actions.operations.empty()) wait_gdn_fold(cuda.stream());
+#endif
+    resources.compute_actions->submit(work_actions);
     advance_compute();
 }
 
@@ -314,8 +321,11 @@ void RankProgramImpl::commit(runtime::ExecutionTicket ticket, runtime::CommandSe
     }
     for (const auto& row : commit.rows)
         f.release_vision |= row.cancelled || row.failed || row.terminal;
-    resources.compute_actions->submit(
-        local_actions(commit.actions, parameters.profile->local.rank));
+    const auto& commit_actions = local_actions(commit.actions, parameters.profile->local.rank);
+#if NINFER_TARGET_V100
+    if (!commit_actions.operations.empty()) wait_gdn_fold(cuda.stream());
+#endif
+    resources.compute_actions->submit(commit_actions);
     gpu_timer.record_retirement();
     compute_done.record(cuda.stream());
     f.retirement = command;
@@ -344,6 +354,9 @@ void RankProgramImpl::discard(runtime::ExecutionTicket ticket, runtime::CommandS
     if (f.graph) f.graph->cancel();
     if (resources.experts) resources.experts->cancel();
     f.run.reset();
+#if NINFER_TARGET_V100
+    wait_gdn_fold(cuda.stream());
+#endif
     gpu_timer.record_retirement();
     compute_done.record(cuda.stream());
     f.phase = ComputePhase::Retiring;
@@ -403,6 +416,17 @@ void RankProgramImpl::drain() {
     }
     if (resources.experts) attempt([&] { resources.experts->cancel(); });
     attempt([&] { ple_driver.drain(); });
+#if NINFER_TARGET_V100
+    if (gdn_fold_stream_) {
+        attempt([&] {
+            const auto status = cudaStreamSynchronize(gdn_fold_stream_);
+            if (status != cudaSuccess)
+                throw std::runtime_error(std::string("Qwen4 GDN fold stream drain: ") +
+                                         cudaGetErrorString(status));
+        });
+        gdn_fold_pending_ = false;
+    }
+#endif
     attempt([&] { resources.synchronize(); });
     compute.reset();
     context.reset();
