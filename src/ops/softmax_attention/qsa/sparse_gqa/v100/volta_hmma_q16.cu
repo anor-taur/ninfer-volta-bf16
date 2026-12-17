@@ -528,7 +528,17 @@ __global__ void classify_tiles_volta(
         if (!tid) tile.count = UnionTile::dense;
         return;
     }
-    constexpr int slots = 2048;
+#if NINFER_TARGET_V100
+    // Union capacity above the classic 2048-slot hash range: grow the table and
+    // the hash window together. Worst-case occupancy is capacity + one 32-lane
+    // round (8 warps x 32 inserts = 256) before the overflow check fires, so
+    // 4096 slots can never fill and the linear probe always terminates.
+    constexpr int slots     = 4096;
+    constexpr int slot_bits = 12;
+#else
+    constexpr int slots     = 2048;
+    constexpr int slot_bits = 11;
+#endif
     __shared__ int ids[slots], used, written;
     __shared__ unsigned masks[slots], active;
     for (int i = tid; i < slots; i += blockDim.x) {
@@ -550,7 +560,7 @@ __global__ void classify_tiles_volta(
                                                          : a.ids[q * 512 + i];
             const unsigned mask =
                 (0x01010101u << m) & (i == work.count ? ~0u >> ((4 - tail) * 8) : ~0u);
-            unsigned slot = (unsigned(id) * 2654435761u) >> 21;
+            unsigned slot = (unsigned(id) * 2654435761u) >> (32 - slot_bits);
             for (;;) {
                 const int prior = atomicCAS(&ids[slot], -1, id);
                 if (prior == -1 || prior == id) {

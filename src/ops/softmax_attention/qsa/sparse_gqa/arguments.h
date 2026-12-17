@@ -27,7 +27,17 @@ struct SparseGqaWork {
 // One descriptor covers eight adjacent queries. Each byte of membership selects
 // the queries that consume the corresponding token of the four-token block.
 struct SparseGqaUnionTile {
-    static constexpr int queries = 8, capacity = 1280;
+    static constexpr int queries = 8;
+#if NINFER_TARGET_V100
+    // Scratch experiment (prefill fallback): eight top-512 selections union to
+    // more than 1280 four-token blocks once the visible history passes ~4K
+    // tokens, so prefill chunks 2+ fall off the shared kernel onto the
+    // single-query fallback. 2048 keeps the crossover regime on the union
+    // kernel; classify_tiles_volta grows its hash to 4096 slots to match.
+    static constexpr int capacity = 2048;
+#else
+    static constexpr int capacity = 1280;
+#endif
     static constexpr int dense = -2, fallback = -1, sub4 = -3;
     int count;
     unsigned live;
