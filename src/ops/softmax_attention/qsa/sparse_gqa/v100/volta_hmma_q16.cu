@@ -592,11 +592,24 @@ struct VoltaUnionStorage {
         alignas(16) std::uint16_t vt[256 * VTStride];
     };
     alignas(16) half p[Warps][8][N + 8];
-    std::int64_t addr_k[N / 4];
-    std::int64_t addr_v[N / 4];
-    std::int64_t addr_ks[N / 4];
-    std::int64_t addr_vs[N / 4];
-    unsigned mask[N / 4];
+    // Double-buffered tile resolution, per the wide-attention prefetch route: the tile
+    // in flight reads buffer t & 1 while the same tile's resolver fills the other one
+    // for t + 1, so the union-block and page-table gathers of t + 1 overlap the QK and
+    // PV of t instead of stalling every thread at the head of the tile.
+    std::int64_t addr_k[2][N / 4];
+    std::int64_t addr_v[2][N / 4];
+    std::int64_t addr_ks[2][N / 4];
+    std::int64_t addr_vs[2][N / 4];
+    unsigned mask[2][N / 4];
+};
+
+// Raw FP8 bytes of one union tile held in registers between issue (a tile ahead, as
+// the reference wide kernel prefetches keys) and dequant+store. K: two 16-byte chunks
+// per thread; V: one chunk each of its two rows. The scale byte travels with its chunk.
+struct VoltaUnionPrefetch {
+    uint4 k[2];
+    uint4 v[2];
+    unsigned char scale[4];
 };
 
 template <bool Dense, bool Vector, bool Ragged>
@@ -641,35 +654,180 @@ __launch_bounds__(256, 1) __global__ void qsa_volta_hmma_union_kernel(
     const int low   = int(blockIdx.y) * tiles / a.splits * N;
     const int high  = min(end, (int(blockIdx.y) + 1) * tiles / a.splits * N);
     const int q_row = warp * 8 + r;
-    const auto present = [&](int row) {
-        return Dense || (((s.mask[row >> 2] >> ((row & 3) * 8)) & 0xffu) != 0u);
+
+    // Wide-route tile pipeline (ported from the reference cooperative wide kernel's
+    // prefetch-a-head route): the union-block and page-table gather for tile t + 1 is
+    // issued at the head of tile t and consumed after its QK, the raw FP8 bytes of
+    // tile t + 1 are loaded into registers during tile t's PV, and only one barrier
+    // separates the K store from the QK. Every product, softmax step and stored bit
+    // below is the previous kernel's; only the movement of data moved earlier.
+    const int split_tiles = (high - low + N - 1) / N;
+    const std::int64_t table_base = std::int64_t(a.table_row(first)) * a.table_stride;
+    const int res_i       = threadIdx.x;
+    const bool res_slot   = res_i < N / 4;
+    uint2 blk_word        = make_uint2(0xffffffffu, 0u); // .x == -1: no block for this thread
+    std::int64_t res_page = 0;
+    std::int32_t res_id   = -1;
+    unsigned res_mem      = 0;
+
+    // Membership of one row of the tile resolved in buffer `buf`.
+    const auto present_row = [&](int buf, int row) {
+        return Dense || (((s.mask[buf][row >> 2] >> ((row & 3) * 8)) & 0xffu) != 0u);
     };
 
-    for (int k0 = low; k0 < high; k0 += N) {
-        if (threadIdx.x < N / 4) {
-            const int i = threadIdx.x;
-            if (k0 + 4 * i < end) {
-                const int ordinal = k0 / 4 + i;
-                int id            = ordinal;
-                if constexpr (!Dense) {
-                    const auto block = a.union_tiles[group].blocks[ordinal];
-                    id               = block.id;
-                    s.mask[i]        = block.membership;
+    // Resolver pipeline for the tile after next; threads 0..N/4-1 own one four-token
+    // block each. load_blk fires the union-block word a whole tile before it is read,
+    // issue_table reads it without a stall and fires the page-table load, and the
+    // consume after the QK writes the addresses. In steady state neither global load
+    // latency is exposed; the first tile still resolves synchronously.
+    const auto load_blk = [&](int k0_blk) {
+        if constexpr (!Dense) {
+            if (res_slot) {
+                if (k0_blk + 4 * res_i < end) {
+                    const int ordinal = k0_blk / 4 + res_i;
+                    blk_word =
+                        *reinterpret_cast<const uint2*>(&a.union_tiles[group].blocks[ordinal]);
+                } else {
+                    blk_word = make_uint2(0xffffffffu, 0u);
                 }
-                const auto page =
-                    a.tables[std::int64_t(a.table_row(first)) * a.table_stride + id / 16];
-                const int row = (id % 16) * 4;
-                s.addr_k[i]   = page + row * a.key.row + head * a.key.head;
-                s.addr_v[i]   = page + row * a.value.row + head * a.value.head;
-                s.addr_ks[i]  = page + row * a.key_scale.row + head * a.key_scale.head;
-                s.addr_vs[i]  = page + row * a.value_scale.row + head * a.value_scale.head;
-            } else if constexpr (!Dense) {
-                s.mask[i] = 0u;
             }
         }
-        __syncthreads();
+    };
+    const auto issue_table = [&](int k0_tbl) {
+        if (!res_slot) return;
+        if constexpr (Dense) {
+            if (k0_tbl + 4 * res_i < end) {
+                res_id   = k0_tbl / 4 + res_i;
+                res_page = a.tables[table_base + res_id / 16];
+            } else {
+                res_id = -1;
+            }
+        } else {
+            const int id = static_cast<int>(blk_word.x);
+            if (id >= 0) {
+                res_id   = id;
+                res_mem  = blk_word.y;
+                res_page = a.tables[table_base + id / 16];
+            } else {
+                res_id = -1;
+            }
+        }
+    };
+    const auto resolve_consume = [&](int buf) {
+        if (!res_slot) return;
+        if (res_id >= 0) {
+            const int row = (res_id % 16) * 4;
+            s.addr_k[buf][res_i]  = res_page + row * a.key.row + head * a.key.head;
+            s.addr_v[buf][res_i]  = res_page + row * a.value.row + head * a.value.head;
+            s.addr_ks[buf][res_i] = res_page + row * a.key_scale.row + head * a.key_scale.head;
+            s.addr_vs[buf][res_i] = res_page + row * a.value_scale.row + head * a.value_scale.head;
+            if constexpr (!Dense) s.mask[buf][res_i] = res_mem;
+        } else if constexpr (!Dense) {
+            s.mask[buf][res_i] = 0u;
+        }
+    };
 
-        load_k_fp8_direct<N, Warps, Vector>(a, s.addr_k, s.addr_ks, s.k, k0, end, present);
+    // Issue tile k0_next's K and V FP8 bytes (and their scale bytes) into registers,
+    // the same rows, chunks and validity the synchronous loaders checked.
+    VoltaUnionPrefetch regs;
+    const auto issue_kv = [&](int k0_next, int buf) {
+#pragma unroll
+        for (int it = 0; it < 2; ++it) {
+            const int idx = threadIdx.x + it * (Warps * 32);
+            const int row = idx >> 4;
+            const int d   = (idx & 15) * 16;
+            if (k0_next + row < end && present_row(buf, row)) {
+                const int blk = row >> 2;
+                const int off = row & 3;
+                regs.k[it]    = load_u16_bytes<Vector>(
+                    a.key.data + s.addr_k[buf][blk] + off * a.key.row + d);
+                regs.scale[it] =
+                    a.key_scale.data[s.addr_ks[buf][blk] + off * a.key_scale.row + (d >> 7)];
+            }
+        }
+        const int idx  = threadIdx.x;
+        const int row0 = (idx >> 4) * 2;
+        const int row1 = row0 + 1;
+        const int d    = (idx & 15) * 16;
+        const int blk  = row0 >> 2;
+        const int off0 = row0 & 3;
+        const int off1 = row1 & 3;
+        const int sg   = d >> 7;
+        if (k0_next + row0 < end && present_row(buf, row0)) {
+            regs.v[0] = load_u16_bytes<Vector>(
+                a.value.data + s.addr_v[buf][blk] + off0 * a.value.row + d);
+            regs.scale[2] =
+                a.value_scale.data[s.addr_vs[buf][blk] + off0 * a.value_scale.row + sg];
+        }
+        if (k0_next + row1 < end && present_row(buf, row1)) {
+            regs.v[1] = load_u16_bytes<Vector>(
+                a.value.data + s.addr_v[buf][blk] + off1 * a.value.row + d);
+            regs.scale[3] =
+                a.value_scale.data[s.addr_vs[buf][blk] + off1 * a.value_scale.row + sg];
+        }
+    };
+
+    // Dequantize and store the registers into the K tile: the synchronous loader's
+    // body with the global load replaced by the prefetched bytes.
+    const auto store_k = [&](int k0, int cur) {
+#pragma unroll
+        for (int it = 0; it < 2; ++it) {
+            const int idx = threadIdx.x + it * (Warps * 32);
+            const int row = idx >> 4;
+            const int d   = (idx & 15) * 16;
+            auto* dst0    = s.k + row * 256 + common::swizzle_xor_64(row, d);
+            auto* dst1    = s.k + row * 256 + common::swizzle_xor_64(row, d + 8);
+            if (k0 + row < end && present_row(cur, row)) {
+                uint4 lo, hi;
+                volta_fp8_dequant_16(regs.k[it], regs.scale[it], lo, hi);
+                common::store_vec(dst0, lo);
+                common::store_vec(dst1, hi);
+            } else {
+                common::store_vec(dst0, make_uint4(0u, 0u, 0u, 0u));
+                common::store_vec(dst1, make_uint4(0u, 0u, 0u, 0u));
+            }
+        }
+    };
+    // The same for the transposed V tile.
+    const auto store_v = [&](int k0, int cur) {
+        const int idx  = threadIdx.x;
+        const int row0 = (idx >> 4) * 2;
+        const int row1 = row0 + 1;
+        const int d    = (idx & 15) * 16;
+        uint4 lo0{}, hi0{}, lo1{}, hi1{};
+        if (k0 + row0 < end && present_row(cur, row0))
+            volta_fp8_dequant_16(regs.v[0], regs.scale[2], lo0, hi0);
+        if (k0 + row1 < end && present_row(cur, row1))
+            volta_fp8_dequant_16(regs.v[1], regs.scale[3], lo1, hi1);
+        const int pk = (((row0 >> 3) ^ ((d >> 4) & ChunkMask)) << 3) | (row0 & 7);
+        const unsigned w0[8]{lo0.x, lo0.y, lo0.z, lo0.w, hi0.x, hi0.y, hi0.z, hi0.w};
+        const unsigned w1[8]{lo1.x, lo1.y, lo1.z, lo1.w, hi1.x, hi1.y, hi1.z, hi1.w};
+#pragma unroll
+        for (int j = 0; j < 8; ++j) {
+            const unsigned p0 = __byte_perm(w0[j], w1[j], 0x5410);
+            const unsigned p1 = __byte_perm(w0[j], w1[j], 0x7632);
+            *reinterpret_cast<unsigned*>(&s.vt[(d + 2 * j + 0) * VTStride + pk]) = p0;
+            *reinterpret_cast<unsigned*>(&s.vt[(d + 2 * j + 1) * VTStride + pk]) = p1;
+        }
+    };
+
+    // The first tile resolves synchronously (its chain has no earlier work to hide
+    // behind), then its bytes go to registers so the loop body is uniform.
+    if (split_tiles > 0) {
+        load_blk(low);
+        issue_table(low);
+        resolve_consume(0);
+        __syncthreads();
+        issue_kv(low, 0);
+        if (split_tiles > 1) load_blk(low + N);
+    }
+
+    for (int t = 0; t < split_tiles; ++t) {
+        const int k0  = low + t * N;
+        const int cur = t & 1;
+        const int nxt = cur ^ 1;
+        store_k(k0, cur);
+        if (t + 1 < split_tiles) issue_table(k0 + N);
         __syncthreads();
 
         float score[8]{};
@@ -682,6 +840,7 @@ __launch_bounds__(256, 1) __global__ void qsa_volta_hmma_union_kernel(
             volta_qpn_mma(score, qv.x, qv.y, kv.x, kv.y);
             volta_qpn_mma(score, qv.z, qv.w, kv.z, kv.w);
         }
+        if (t + 1 < split_tiles) resolve_consume(nxt);
 
         float maximum[2]{-CUDART_INF_F, -CUDART_INF_F};
 #pragma unroll
@@ -691,7 +850,7 @@ __launch_bounds__(256, 1) __global__ void qsa_volta_hmma_union_kernel(
                 if (k0 + local_k > position) score[i] = -CUDART_INF_F;
             } else {
                 if (k0 + local_k >= end ||
-                    !(s.mask[local_k >> 2] & (1u << (8 * (local_k & 3) + warp))))
+                    !(s.mask[cur][local_k >> 2] & (1u << (8 * (local_k & 3) + warp))))
                     score[i] = -CUDART_INF_F;
             }
             const int hi = (i >> 1) & 1;
@@ -719,8 +878,13 @@ __launch_bounds__(256, 1) __global__ void qsa_volta_hmma_union_kernel(
         state[1].accumulate(alpha[1], tile_sum[1]);
         __syncthreads();
 
-        load_vt_fp8_direct<N, Warps, Vector>(a, s.addr_v, s.addr_vs, s.vt, k0, end, present);
+        store_v(k0, cur);
         __syncthreads();
+
+        if (t + 1 < split_tiles) {
+            issue_kv(k0 + N, nxt);
+            if (t + 2 < split_tiles) load_blk(k0 + 2 * N);
+        }
 
 #pragma unroll
         for (int dt = 0; dt < 8; ++dt) {
@@ -739,6 +903,11 @@ __launch_bounds__(256, 1) __global__ void qsa_volta_hmma_union_kernel(
                 volta_qpn_mma(acc[dt], pv.z, pv.w, vv.z, vv.w);
             }
         }
+        // The K and V tiles share one shared-memory union, and the next tile's K store
+        // lands at the head of the following iteration with no barrier of its own; this
+        // one separates the previous PV's reads of the V tile from that store, exactly
+        // as the synchronous kernel's first barrier did.
+        __syncthreads();
     }
 
     float maximum[2]{state[0].maximum * scale, state[1].maximum * scale};
