@@ -9,6 +9,7 @@
 #include "ninfer/ops/sampling.h"
 
 #include <algorithm>
+#include <cstdlib>
 #include <numeric>
 
 namespace ninfer::models::qwen4 {
@@ -130,6 +131,17 @@ ExecutionPlan physical_plan(std::shared_ptr<const execution::ModelProfile> profi
         auto& ple         = out.ple.emplace();
         ple.max_rows      = o.max_concurrency;
         ple.max_positions = out.persistent.buffers.batch.max_positions;
+        // Prototype knobs for the disk PLE path; unset keeps the built-in defaults
+        // (io_depth 128, cache 64 MiB). NINFER_PLE_IO_DEPTH: 1..65535 in-flight 4 KiB
+        // page reads. NINFER_PLE_CACHE_MIB: 0..4096 MiB of retained decoded rows.
+        if (const char* v = std::getenv("NINFER_PLE_IO_DEPTH")) {
+            const long depth = std::strtol(v, nullptr, 10);
+            if (depth >= 1 && depth <= 65535) ple.io_depth = static_cast<std::uint32_t>(depth);
+        }
+        if (const char* v = std::getenv("NINFER_PLE_CACHE_MIB")) {
+            const long mib = std::strtol(v, nullptr, 10);
+            if (mib >= 0 && mib <= 4096) ple.cache_bytes = std::size_t(mib) << 20;
+        }
     }
     const bool handoff = out.ple && out.profile->ple_placement != ple::Placement::Device;
     const auto drafts  = out.shape.draft_tokens;

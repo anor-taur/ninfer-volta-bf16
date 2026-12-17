@@ -1151,6 +1151,243 @@ __global__ __launch_bounds__(256, 2) void grouped_gate_up_prefill_bn64_v100(
     }
 }
 
+// ---------- Role-split prefill gate_up (design ported from volta-revival-35B
+// expert_hmma_sm70_q6_rs / expert_hmma_sm70_nvfp4_rs, Apache-2.0) ----------
+//
+// The CTA's eight warps split into two roles over the same grouped gate_up tile
+// (128 rows = 64 gate + 64 up, kBN tokens, K = H):
+//   - warps 0..3 are HMMA-only: they read the two FP16 operand tiles from shared memory
+//     and issue HMMA, holding the FP32 accumulators c[2][kBN/16][8], and never touch
+//     global memory. Warp wm = warp&1 covers the 64-row gate/up half, wn = warp>>1 the
+//     kBN/2 token half;
+//   - warps 4..7 are staging-only: they load one K tile of NVFP4 weights and activations
+//     a tile ahead, decode the weights in registers with the same
+//     decode_nvfp4_k32_to_smem, and store both operand tiles.
+// The operand tiles are double-buffered, so staging of tile s+1 overlaps the HMMA of
+// tile s. The fragment mapping, decode arithmetic and epilogue (silu*up, divisor and
+// inv_scale scaling, BF16 fallback recompute) are bit-identical to
+// grouped_gate_up_prefill_bn32/bn64_v100; only the issuing warps and the staging
+// schedule differ.
+//
+// Smem: the <32, 64> instantiation stages 46,080 B (the bn32 budget); the <64, 32>
+// instantiation stages 30,720 B under the 32,768 B out_s union. Both stay within the
+// 2 CTA/SM carveout under __launch_bounds__(256, 2).
+
+template <int kBN, int kBK>
+__global__ __launch_bounds__(256, 2) void grouped_gate_up_prefill_rs_v100(
+    const __nv_bfloat16* __restrict__ x_bf16, const std::uint16_t* __restrict__ x_fp16,
+    const float* __restrict__ x_scale, const std::uint8_t* __restrict__ x_fallback,
+    ExpertMatrixDeviceView bank, grouped::Groups groups, float* __restrict__ product_fp32) {
+    constexpr int kBM      = 128; // 64 gate + 64 up rows
+    constexpr int kStride  = kBK + 8;  // halves (16B aligned)
+    constexpr int RowTiles = I / 64;   // 8 tiles
+    constexpr int kTiles   = H / kBK;  // K tiles
+    constexpr int kXU      = kBK / 8;  // activation uint4s per token row per K tile
+    constexpr int kWh      = kBK / 32; // weight uint4s (32 codes) per row per K tile
+    constexpr int x_stride = H / 8;
+
+    union alignas(16) {
+        struct {
+            half w_s[2][kBM * kStride];
+            half x_s[2][kBN * kStride];
+        } stage;
+        float out_s[kBN * kBM];
+    } __shared__ smem;
+    __shared__ int s_tokens[kBN];
+    __shared__ int s_packed[kBN];
+    __shared__ float s_inv_scale[kBN];
+    __shared__ std::uint8_t s_fb[kBN];
+
+    const int total_jobs = *groups.jobs;
+    const int total_work = total_jobs * RowTiles;
+    const int tid        = int(threadIdx.x);
+    const int warp       = tid >> 5;
+    const int lane       = tid & 31;
+    const int qp         = (lane >> 2) & 3;
+    const int r          = (lane & 3) + ((lane >> 4) << 2);
+
+    // HMMA role geometry (warps 0..3)
+    const int wm       = warp & 1; // 0: gate rows 0..63, 1: up rows 64..127
+    const int wn       = warp >> 1;
+    const int phys_wr0 = v100_moe_w_row(wm * 64 + qp * 8 + r);
+    const int phys_wr1 = v100_moe_w_row(wm * 64 + 32 + qp * 8 + r);
+
+    // Staging role geometry (warps 4..7): thread ts decodes weight row ts
+    const int ts         = tid - 128;
+    const int phys_w_row = v100_moe_w_row(ts);
+
+    for (int work = int(blockIdx.x); work < total_work; work += int(gridDim.x)) {
+        const int job      = work / RowTiles;
+        const int row_tile = work % RowTiles;
+        const int expert   = groups.job_experts[job];
+        const int col0     = groups.job_columns[job];
+        const int base_off = groups.offsets[expert] + col0;
+        const int count    = min(kBN, groups.counts[expert] - col0);
+        const auto weight  = nvfp4::resolve<true>(bank, expert);
+
+        if (tid < kBN) {
+            if (tid < count) {
+                const int packed = base_off + tid;
+                const int tok    = groups.assignments[packed] / K;
+                s_packed[tid]    = packed;
+                s_tokens[tid]    = tok;
+                s_inv_scale[tid] = inverse_pow2(x_scale[tok]);
+                s_fb[tid]        = x_fallback[tok];
+            } else {
+                s_packed[tid]    = -1;
+                s_tokens[tid]    = 0;
+                s_inv_scale[tid] = 0.0f;
+                s_fb[tid]        = 0u;
+            }
+        }
+        __syncthreads();
+
+        if (warp >= 4) {
+            // ---------------- Staging role ----------------
+            const int g_w_row =
+                ts < 64 ? (row_tile * 64 + ts) : (row_tile * 64 + (ts - 64) + I);
+            const auto* w_code_row = weight.codes + std::int64_t(g_w_row) * (H / 2);
+            const auto* x_h2       = reinterpret_cast<const uint4*>(x_fp16);
+
+            // x loads: flat f = ts + 128*j covers kBN tokens x kXU uint4s exactly.
+            const uint4* x_ptr[2];
+#pragma unroll
+            for (int j = 0; j < 2; ++j) {
+                const int f  = ts + 128 * j;
+                const int xt = f / kXU;
+                x_ptr[j] = (xt < count && !s_fb[xt])
+                               ? (x_h2 + std::int64_t(s_tokens[xt]) * x_stride)
+                               : nullptr;
+            }
+
+            uint4       rw[kWh];
+            std::uint16_t rs[kWh];
+            uint4       rx[2];
+            const auto load_w = [&](int s) {
+#pragma unroll
+                for (int h = 0; h < kWh; ++h) {
+                    const int g0 = 2 * (s * kWh + h);
+                    rw[h] = __ldg(reinterpret_cast<const uint4*>(w_code_row + g0 * 8));
+                    rs[h] = __ldg(reinterpret_cast<const std::uint16_t*>(
+                        weight.scales + common::nvfp4_scale_byte_offset(g_w_row, g0, H)));
+                }
+            };
+            const auto load_x = [&](int s) {
+#pragma unroll
+                for (int j = 0; j < 2; ++j) {
+                    const int f  = ts + 128 * j;
+                    const int xt = f / kXU;
+                    const int xk = f % kXU;
+                    rx[j] = x_ptr[j] ? __ldg(x_ptr[j] + s * kXU + xk) : uint4{};
+                }
+            };
+
+            load_w(0);
+            load_x(0);
+            for (int s = 0; s < kTiles; ++s) {
+                const int buf = s & 1;
+                half* w_dst = smem.stage.w_s[buf] + phys_w_row * kStride;
+                half* x_dst = smem.stage.x_s[buf];
+#pragma unroll
+                for (int h = 0; h < kWh; ++h) {
+                    decode_nvfp4_k32_to_smem(w_dst + h * 32, rw[h], rs[h]);
+                }
+#pragma unroll
+                for (int j = 0; j < 2; ++j) {
+                    const int f  = ts + 128 * j;
+                    const int xt = f / kXU;
+                    const int xk = f % kXU;
+                    *reinterpret_cast<uint4*>(x_dst + xt * kStride + xk * 8) = rx[j];
+                }
+                if (s + 1 < kTiles) {
+                    load_w(s + 1);
+                    load_x(s + 1);
+                }
+                __syncthreads();
+            }
+            __syncthreads(); // rendezvous with the HMMA warps' last-read barrier
+            __syncthreads(); // the accumulator dump into out_s is complete
+        } else {
+            // ---------------- HMMA role ----------------
+            float c[2][kBN / 16][8]{};
+            __syncthreads(); // buffer 0 holds K tile 0
+            for (int s = 0; s < kTiles; ++s) {
+                const half* ws = smem.stage.w_s[s & 1];
+                const half* xs = smem.stage.x_s[s & 1];
+#pragma unroll
+                for (int k8 = 0; k8 < kBK; k8 += 8) {
+                    uint4 bv[2], av[kBN / 16];
+                    bv[0] = *reinterpret_cast<const uint4*>(ws + phys_wr0 * kStride + k8);
+                    bv[1] = *reinterpret_cast<const uint4*>(ws + phys_wr1 * kStride + k8);
+#pragma unroll
+                    for (int ni = 0; ni < kBN / 16; ++ni) {
+                        const int xr = wn * (kBN / 2) + ni * 8 + r;
+                        av[ni] = *reinterpret_cast<const uint4*>(xs + xr * kStride + k8);
+                    }
+#pragma unroll
+                    for (int mi = 0; mi < 2; ++mi) {
+                        const uint4 b = mi == 0 ? bv[0] : bv[1];
+#pragma unroll
+                        for (int ni = 0; ni < kBN / 16; ++ni) {
+                            volta_qpn_mma(c[mi][ni], av[ni].x, av[ni].y, b.x, b.y);
+                            volta_qpn_mma(c[mi][ni], av[ni].z, av[ni].w, b.z, b.w);
+                        }
+                    }
+                }
+                __syncthreads();
+            }
+#pragma unroll
+            for (int mi = 0; mi < 2; ++mi) {
+#pragma unroll
+                for (int ni = 0; ni < kBN / 16; ++ni) {
+#pragma unroll
+                    for (int i = 0; i < 8; ++i) {
+                        const int tok_idx = (i & 2) | ((lane & 16) ? 4 : 0) | (lane & 1);
+                        const int col_idx = (i & 1) | (lane & 2) | ((i >> 2) << 2);
+                        const int local_t = wn * (kBN / 2) + ni * 8 + tok_idx;
+                        const int local_r = wm * 64 + mi * 32 + qp * 8 + col_idx;
+                        smem.out_s[local_t * kBM + local_r] = c[mi][ni][i];
+                    }
+                }
+            }
+            __syncthreads(); // the dump is visible to the epilogue
+        }
+
+        for (int e = tid; e < count * 64; e += 256) {
+            const int col    = e >> 6;
+            const int row_in = e & 63;
+            const int out_r  = row_tile * 64 + row_in;
+            float gate_val = 0.0f, up_val = 0.0f;
+            if (__builtin_expect(s_fb[col] != 0u, false)) {
+                const auto* xb = x_bf16 + std::int64_t(s_tokens[col]) * H;
+                for (int g = 0; g < H / 16; ++g) {
+                    const uint4 x0 = __ldg(reinterpret_cast<const uint4*>(xb + g * 16));
+                    const uint4 x1 = __ldg(reinterpret_cast<const uint4*>(xb + g * 16 + 8));
+                    const uint2 gw = __ldg(reinterpret_cast<const uint2*>(
+                        weight.codes + std::int64_t(out_r) * (H / 2) + g * 8));
+                    const auto gs =
+                        __ldg(weight.scales + common::nvfp4_scale_byte_offset(out_r, g, H));
+                    gate_val       = dot_bf16_k16_fast(gate_val, gw.x, gw.y, gs, x0, x1);
+                    const uint2 uw = __ldg(reinterpret_cast<const uint2*>(
+                        weight.codes + std::int64_t(out_r + I) * (H / 2) + g * 8));
+                    const auto us =
+                        __ldg(weight.scales + common::nvfp4_scale_byte_offset(out_r + I, g, H));
+                    up_val = dot_bf16_k16_fast(up_val, uw.x, uw.y, us, x0, x1);
+                }
+                gate_val = scale_by_divisor(gate_val, 1.0f, weight.divisor);
+                up_val   = scale_by_divisor(up_val, 1.0f, weight.divisor);
+            } else {
+                gate_val = scale_by_divisor(smem.out_s[col * kBM + row_in], s_inv_scale[col],
+                                            weight.divisor);
+                up_val   = scale_by_divisor(smem.out_s[col * kBM + row_in + 64], s_inv_scale[col],
+                                            weight.divisor);
+            }
+            product_fp32[std::int64_t(s_packed[col]) * I + out_r] = common::silu(gate_val) * up_val;
+        }
+        __syncthreads();
+    }
+}
+
 __global__ __launch_bounds__(256, 2) void grouped_down_prefill_bn64_v100(
     const float* __restrict__ prod_fp32, const std::uint16_t* __restrict__ prod_fp16,
     const float* __restrict__ prod_scale, const std::uint8_t* __restrict__ prod_fallback,
@@ -2023,6 +2260,12 @@ void launch(const Tensor& x, const SwiGLUProfile&, const CudaSwiGLUExperts& expe
             s.product_fp16, prod_max);
     } else {
         static const bool smem_configured = []() {
+            (void)cudaFuncSetAttribute(grouped_gate_up_prefill_rs_v100<32, 64>,
+                                       cudaFuncAttributePreferredSharedMemoryCarveout,
+                                       cudaSharedmemCarveoutMaxShared);
+            (void)cudaFuncSetAttribute(grouped_gate_up_prefill_rs_v100<64, 32>,
+                                       cudaFuncAttributePreferredSharedMemoryCarveout,
+                                       cudaSharedmemCarveoutMaxShared);
             (void)cudaFuncSetAttribute(grouped_gate_up_prefill_bn32_v100,
                                        cudaFuncAttributePreferredSharedMemoryCarveout,
                                        cudaSharedmemCarveoutMaxShared);
@@ -2040,10 +2283,10 @@ void launch(const Tensor& x, const SwiGLUProfile&, const CudaSwiGLUExperts& expe
         (void)smem_configured;
         const int blocks = std::min(max_jobs * (I / 64), execution.multiprocessor_count() * 4);
         if (cols == 32) {
-            grouped_gate_up_prefill_bn32_v100<<<blocks, 256, 0, stream>>>(
+            grouped_gate_up_prefill_rs_v100<32, 64><<<blocks, 256, 0, stream>>>(
                 input, s.x_fp16, s.x_scale, s.x_fallback, experts.bank.gate_up, g, s.product_fp32);
         } else {
-            grouped_gate_up_prefill_bn64_v100<<<blocks, 256, 0, stream>>>(
+            grouped_gate_up_prefill_rs_v100<64, 32><<<blocks, 256, 0, stream>>>(
                 input, s.x_fp16, s.x_scale, s.x_fallback, experts.bank.gate_up, g, s.product_fp32);
         }
     }

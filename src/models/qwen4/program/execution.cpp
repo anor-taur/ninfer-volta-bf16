@@ -218,6 +218,14 @@ void RankProgramImpl::prepare_packed_prefill() {
     }
     if (!ple_driver.require(f.ple, f.request.ticket, f.rows, f.tokens, 1, false, packed.segments))
         return;
+    // PLE read-ahead: a single-member prefill carries the next chunk's window in
+    // ForwardWork::prefetch. Issue its disk reads now as an optional window so the I/O
+    // worker drains them behind this chunk's GPU work; the next chunk's require then
+    // claims the warmed window instead of waiting on the drive. The AfterMain issue in
+    // dispatch.cpp stays as a fallback and is a no-op when this one succeeded.
+    if (const auto* next = std::get_if<ForwardWork>(&f.request.work.operation);
+        next && next->prefetch)
+        ple_driver.prefetch(*next->prefetch);
     const auto layout = packed_input_view(*resources.buffers().packed_main, dimension(f.tokens),
                                           dimension(packed.segments.size()));
     f.batch = prepare_packed_inputs(layout, packed.segments, f.tokens, false, packed.ragged);
@@ -255,6 +263,9 @@ void RankProgramImpl::prepare_forward() {
         !ple_driver.require(f.ple, f.request.ticket, f.rows, f.tokens,
                             f.sequence ? 1 : f.physical.rows))
         return;
+    // Same read-ahead as prepare_packed_prefill; covers replay windows. Decode rounds
+    // carry no prefetch and skip this.
+    if (forward && forward->prefetch) ple_driver.prefetch(*forward->prefetch);
     prepare_main_inputs(f.rows, f.tokens);
     if (!f.sequence && !f.graph_route) install_decode(f.physical.rows);
     if (!f.graph_route || f.sequence) ple_driver.lookup(f.batch, parallel ? &*parallel : nullptr);
