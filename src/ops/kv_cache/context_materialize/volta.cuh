@@ -17,7 +17,7 @@ namespace ninfer::ops::detail::context_kv {
 // Supports both RowSplit (Prepacked=false) and load-time coalesced VoltaQpn (Prepacked=true),
 // with optional GroupMajor FP16 staged activations (UseGm=true).
 template <int Hidden, int KVHeads, int Tiles, bool Prepacked, bool UseGm>
-__global__ __launch_bounds__(128, (Tiles == 1 && UseGm) ? 8 : 4) void context_kv_volta_qpn_kernel(
+__global__ __launch_bounds__(128, 4) void context_kv_volta_qpn_kernel(
     const __nv_bfloat16* __restrict__ hidden, const uint4* __restrict__ gm_hidden,
     const int* __restrict__ positions, const int* __restrict__ counts,
     const int* __restrict__ token_to_seq, DeviceLayers layers, float* __restrict__ key_scratch,

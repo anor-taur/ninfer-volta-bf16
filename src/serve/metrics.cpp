@@ -551,7 +551,8 @@ std::string Metrics::render(const EngineSnapshot& snapshot, const ServiceSnapsho
            "Age of physical memory sample, including time retained at its producer.");
     header("vision_bytes", "gauge",
            "Vision budget and live output window by rank; subsets of owned backing.");
-    header("ple_rows_total", "counter", "PLE requested, cached and shared rows.");
+    header("ple_rows_total", "counter",
+           "PLE requested, cached, shared rows and shared pages.");
     header("ple_reads_total", "counter", "Completed PLE storage reads.");
     header("expert_cache_bytes", "gauge", "Expert cache capacity, used and ready bytes.");
     for (const auto& rank : snapshot.ranks) {
@@ -580,7 +581,8 @@ std::string Metrics::render(const EngineSnapshot& snapshot, const ServiceSnapsho
             const auto& p = *rank.memory.ple;
             for (const auto& [name, value] :
                  std::array{std::pair{"requested", p.rows}, std::pair{"cached", p.cache_hits},
-                            std::pair{"shared", p.shared_rows}})
+                            std::pair{"shared", p.shared_rows},
+                            std::pair{"shared_pages", p.shared_pages}})
                 out << "ninfer_ple_rows_total{rank=\"" << rank.rank << "\",kind=\"" << name
                     << "\"} " << value << '\n';
             out << "ninfer_ple_reads_total{rank=\"" << rank.rank << "\"} " << p.reads << '\n';

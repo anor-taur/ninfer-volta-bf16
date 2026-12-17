@@ -72,7 +72,16 @@ private:
         return std::chrono::duration<double, std::milli>(Clock::now() - started_).count();
     }
 
-    [[nodiscard]] bool in_budget() const { return elapsed_ms() < constraints_.budget_ms; }
+    // A cold boot can burn the whole budget before a single anchor lands, which
+    // empties the schedule and leaves the fit on default weights. Until the first
+    // timed anchor exists, extend the gate by a fixed multiple of the budget so
+    // the fit always gets data; the multiple bounds the worst-case startup delay.
+    static constexpr double kFirstAnchorGrace = 4.0;
+
+    [[nodiscard]] bool in_budget() const {
+        if (elapsed_ms() < constraints_.budget_ms) return true;
+        return anchors_.empty() && elapsed_ms() < kFirstAnchorGrace * constraints_.budget_ms;
+    }
 
     template <class Event>
     Event wait(std::optional<ExecutionTicket> ticket = {}) {

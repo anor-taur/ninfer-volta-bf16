@@ -219,7 +219,22 @@ SparseGqaPlan select_eight_head_plan(KvCacheStorage storage, int tokens, std::in
     const bool native  = storage == KvCacheStorage::BFloat16;
     const bool fp8     = storage == KvCacheStorage::Fp8E4m3fnGroup128Ue8m0;
     const bool union_grid = full_prefix && fp8 && tokens >= 16 && queries >= 512;
-    if (union_grid && !prefix) {
+    // Decode verify widths reuse the union grid when every flat group of eight
+    // adjacent queries stays inside one sequence: a width that is a multiple of
+    // eight aligns groups to sequences, and a batch of one keeps any width from
+    // four up inside the single sequence.
+    const bool union_decode = full_prefix && fp8 && tokens >= 4 &&
+                              (tokens % 8 == 0 || (tokens < 8 && queries == tokens));
+    // union_decode deliberately ignores the context bucket. The decode graph
+    // suite captures one patch per unique profile across the whole bucket
+    // range and requires every patch to have the same kernel slice length;
+    // gating the union grid on !prefix would capture Compact/Mma patches in
+    // the prefix buckets and BlockUnion patches above kMaxSelectedTokens, and
+    // the two instances capture different node counts ("context bucket
+    // changed the kernel slice length"). At prefix buckets the indexer
+    // selects every four-token block (C <= 512 = kIndexerSelected), so the
+    // union grid computes exact full attention there as well.
+    if ((union_grid && !prefix) || union_decode) {
         const auto groups = ((queries + 7) / 8) * heads.kv;
         const int splits  = int(
             std::bit_floor(unsigned(std::clamp<std::int64_t>(std::int64_t(sms) / groups, 1, 16))));

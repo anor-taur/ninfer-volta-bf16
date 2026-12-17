@@ -493,6 +493,9 @@ void OperationalLog::engine_capacity(const GenerationService& service) const {
                     << spec.calibration_contexts << " contexts in "
                     << product::format_pretty_duration(spec.calibration_seconds);
         logger_->info("{}", summary.str());
+        if (spec.calibrated && spec.calibration_anchors == 0)
+            logger_->warn("speculative | calibration budget expired before any anchor "
+                          "landed | cost model running on default weights");
     }
     for (std::size_t i = 0; i < description.ranks.size(); ++i) {
         const auto& rank   = description.ranks[i];

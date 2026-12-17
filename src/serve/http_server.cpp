@@ -207,6 +207,15 @@ HttpServer::HttpServer(product::ServeOptions options, std::shared_ptr<spdlog::lo
     };
     server_.set_socket_options(configure_http_server_socket);
     server_.set_payload_max_length(options_.max_request_bytes);
+    // A stalled request-body upload must not become a fatal empty-body 400:
+    // cpp-httplib fails the body read at the server read timeout and answers
+    // 400 with no body at all (its read_content path sets BadRequest_400 when
+    // the read fails for any reason but the payload limit), which an opencode
+    // agentic loop hits as a dead turn it cannot retry itself. 30 s rides out
+    // a link blip or a client write stall. Idle keep-alive connections are
+    // still reaped by the keep-alive timeout, a separate parameter, so this
+    // does not let an idle pooled connection hold a worker any longer.
+    server_.set_read_timeout(30);
     register_routes();
 }
 

@@ -75,11 +75,17 @@ select_causal_sliding_window_attention_plan(AttentionHeadGeometry geometry, std:
 
 #if NINFER_TARGET_V100
     // Volta HMMA.884 causal SWA uses 32-key tiles and targets ~64-128 CTAs across 80 SMs.
+    // At batch=1, tokens=1 the CTA is one warp and the window holds 64 key tiles: 32
+    // splits leave 64 CTAs under one wave with two serial tiles each. 64 splits give
+    // 128 CTAs, one tile each: measured 32.77 -> 27.65 us cold and 26.62 -> 23.58 us
+    // warm (B=1, L=2048). Wider blocks regress instead (T=4: 23.55 -> 27.65, T=8:
+    // 28.67 -> 37.89 cold), so only the single-token decode shape raises to 64.
+    // 64 stays within the reduce kernel kContextQueryMaxSplit=64 instantiation.
     const int key_block    = 32;
     const int reduce_warps = batch <= 2 ? 1 : 4;
     int splits;
     if (batch == 1)
-        splits = 32;
+        splits = tokens == 1 ? 64 : 32;
     else if (batch == 2)
         splits = 20;
     else if (batch <= 4)
