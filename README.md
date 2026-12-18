@@ -1,337 +1,238 @@
-# NInfer Volta (`sm_70`)
+# NInfer Volta (`sm_70`) — Qwen4-35B-A3B BF16 engram build
 
-Native C++/CUDA LLM inference for **NVIDIA Tesla V100 32 GB (`sm_70`)**, ported from upstream [NInfer](https://github.com/Neroued/ninfer) (synced through `c64a4600`, Volta inference commit `b5b28e71`, tag `v100-qwen4-20261213`).
+Native C++/CUDA LLM inference for **NVIDIA Tesla V100 32 GB (`sm_70`)**, forked from upstream [NInfer](https://github.com/Neroued/ninfer) through [drcain1/ninfer-volta](https://github.com/drcain1/ninfer-volta). The `volta-bf16` branch is the production deployment build: **Qwen4-35B-A3B** with the lossless **BF16 engram (PLE) table served from SSD**, 600K context, 4 lanes, DFlash2 `K=7`, served over an OpenAI-compatible HTTP endpoint.
 
-Built to push both **DFlash2 / DSpark speculative decoding (`K=7`) with CUDA graphs** and **long-context prefill** close to the V100's compute and HBM2 ceilings—supporting **Qwen4-35B-A3B (NVFP4 MoE + 1M QSA sparse attention + GDN + Hyper-Connections + NF4 PLE + Vision + 5-layer SWA DFlash2 `K=7`)** at **262K context (~884.7K FP8 KV tokens)**, **Inkling-2-Mini (48-layer looped Block-AttnRes MoE + PE-Lang ViT Vision + DSpark `K=7`)** at **320K (`327,680`) context**, and **Qwen3.5/3.8 27B (GDN + NVFP4)** at **232K context** inside a single 32 GB card with no Python inference runtime.
+## Fork overview
 
-## Highlights
+| | |
+| --- | --- |
+| Upstream | [Neroued/ninfer](https://github.com/Neroued/ninfer) |
+| Volta port | [drcain1/ninfer-volta](https://github.com/drcain1/ninfer-volta), branch `volta`; merged here through `b5b28e71` (Astra 6.3 kernels, tag `v100-qwen4-20261213`) at `bd1b20ee` |
+| This branch | `volta-bf16`: `pr-1` (external BF16 engram rows on the host) + the `b5b28e71` merge + `7e2f3de5` (serve the BF16 PLE table from disk) + the 2026-12-17 optimization stack (`47c2da38`, `50f66d8e`, `0908382e`, `7ab37ddb`, `cabfdac4`, `e754f861`) + six tier-1 upstream cherry-picks (`1965e24c`, `3e90a9d2`, `ad0b0aad`, `88c8882f`, `250d832e`, `ce51cbc5`) |
+| Branch tip | `ce51cbc5` |
 
-All headline figures are measured on a single **Tesla V100 PCIe 32 GB** (170 W, **stock 877.5 MHz HBM2**) running **Swift 1.5 Qwen3.8 27B OrcaRouter NVFP4** at **232K max context** (`int8` KV, `bf16` linear state, `8.59 GiB` pinned host cache, `prefill-chunk 2048`, vision + prefix reuse enabled, 2 lanes):
+`origin/volta` has moved past the merge point (Tier B prefill, RHT+INT4 KV cache, GDN recurrence work; tip `9ef68b87`). Six tier-1 correctness/robustness fixes from it are cherry-picked into `volta-bf16` (see the optimization shift below); the rest of the post-`b5b28e71` work is not merged.
 
-- **1.71× faster `0 → 230K` prefill (up to 1.86× at 200K–230K)**: full `0 → 230K` prefill drops from **11m 42s (`702.4 s`)** to **6m 52s (`411.6 s`)** — **1,023 tok/s** (`0→32K`), **815 tok/s** (`32K→64K`), **501 tok/s** (`125K→150K`), and **379 tok/s** (`200K→230K`).
-- **104.8 tok/s single-stream decode at 1K** (**153.4 tok/s** peak request, **34.71 ms/round**, **1.04 s** TTFT; **+19.1%** faster 24K TTFT at `23.34 s` / `1,032 tok/s`).
-- **156.7 tok/s aggregate 2-stream decode** (`78.0 + 78.8 tok/s` across 2 concurrent 256-token requests, peak VRAM **31,982 MiB**).
-- **232K context fit & cache stability**: ~269.5K device KV tokens + 8.59 GiB pinned host prefix cache; verified across a 61-request 150K eviction stress + 230K warm-resumption run with **0 cache losses**, **11.18 GiB** peak RSS, and **0 KiB** server swap.
-- **Lossless accuracy**: `wikipedia_en.txt` (`8K/4K`, `int8` KV, `bf16` linear state) **PPL 5.8397** vs prior `68f0d17c` **5.8393** (`+0.000075` NLL, `1,067.5 tok/s`); `ninfer-ppl-1m-v1 / quick` (`261,167` scored tokens) **PPL 4.2388** (`588.1 tok/s`).
-- **No DFlash2 artifact repacking**: standard `pack_volta` v3 `.ninfer` artifacts prepack all DFlash2 Q8/Q4 weights in place on GPU at load time.
+## Deployment configuration
 
-## Architecture & Volta Optimization Findings
+**Qwen4-35B-A3B** (40 layers, 256 routed NVFP4 experts top-8 + FP8 shared expert, 10 QSA 1M-context sparse-GQA layers, 30 GDN linear-attention layers, `hc::mix` Hyper-Connections, vision encoder, 5-layer SWA DFlash2 `K=7` drafter) served from `qwen4-v100-bf16.toml`:
 
-Upstream NInfer targets Blackwell / Hopper (`sm_100`/`sm_120`) and drops `sm_70`. This port implements native Volta (`mma.sync.aligned.m8n8k4`) tensor-core kernels and runtime scheduling without assuming hardware FP4, FP8, BF16 tensor cores, or TMA. Every active Volta decode and prefill kernel is audited with `cuobjdump` for **`STACK:0 LOCAL:0`**.
+| Setting | Value |
+| --- | --- |
+| Model | `<MODEL_DIR>/qwen4_35b_a3b.ninfer` (upstream v3 artifact, no repacking) |
+| PLE table | `<MODEL_DIR>/engram/Qwen4-35B-A3B-ngram-table-BF16-ninfer-v3.ninfer` (40.96 GB lossless BF16 n-gram table; `ple_placement = "disk"`, io_uring direct reads off the model SSD) |
+| Context | `max_context = 600000`, `context_capacity = "auto"` |
+| Lanes | `max_concurrency = 4` |
+| KV / state | `kv_dtype = "fp8"`, `linear_state_dtype = "fp32"` |
+| Prefill | `prefill_chunk = 4096` |
+| Speculative | DFlash2 adaptive, `draft_tokens = 7`, `proposal_head = "full"`, no `lookup_ngram` |
+| Host context cache | `host_capacity = "32GiB"` pinned |
+| Vision | on, `memory_budget = "1GiB"` |
+| Server | `<HOST>:<PORT>`, `max_tokens = 32768` |
 
-### Prefill path (`5ed940b0`)
+Boot: startup calibration varies with page-cache state (15 s budget; the tier-1 build reached `engine ready` in 11.7 s warm, 26 calibration anchors; cold boots with a full engram read run up to ~4.5 min). The serve log appends across restarts; health is `GET /health` on the serving port. There is no supervisor: if the engine dies, nothing restarts it.
 
-- **Volta HMMA prefill attention (`volta_prefill::prefill_kernel`, `REG:255 STACK:0`)**:
-  - Uses **8 warps** (`128` grouped query rows/CTA, `2×2` warp HMMA tiles), **`Bc=64` overlayed K/V** in `96 KB` shared memory, **register-shuffled `P`** (zero shared-memory `P`), bank-conflict-free XOR swizzles for `Q`/`K`/`V`, `STS.128` `V` staging, double-buffered register prefetch, constant-stride `QK^T` addressing, and an unmasked interior causal fast path.
-  - Microbenchmark throughput (stock 877.5 MHz): **147.6 → 59.19 ms/layer** (**55.7 TFLOPS**, **2.50×**) at 64K and **~445 → 181.59 ms/layer** (**54.5 TFLOPS**, **2.45×**) at 192K (`max_abs_diff = 3.05e-5`, ~1 BF16 ULP).
-  - *Key Volta findings*: `128 rows/CTA` (`384` CTAs) decisively beats `64 rows/CTA` Q-in-registers (`768` CTAs, `82–99 ms/layer`) because halving CTA count cuts L2 K/V read traffic in half; staging FP16 K/V once via `gather` beats inline paged-INT8 dequantization inside every CTA (`59.9` vs `62.2 ms` at 64K; `181.6` vs `189.2 ms` at 192K).
-- **Volta HMMA chunked GDN recurrence & prepare (`recurrence.cu`, `prepare.cu`, `v100/plan.cpp`)**:
-  - Replaces software-emulated FP32 contractions with a dedicated **`DV=32` 4-warp `HMMA.884` recurrence kernel** (`30.7 KB` smem, **3 CTAs/SM**, `REG:136–145 STACK:0`, `194 → ~44 ms/chunk`, **~4.5×**) and a **4-warp `HMMA.884` `prepare_kernel`** (`20.5 KB` smem, `REG:70–78 STACK:0`, `47 → 4.8 ms/chunk`, **~9.8×**).
-  - *Key precision finding*: quantizing the tiny `16×16` `solve @ R` and `mqk @ Delta` steps to FP16 with a lazy scale skip introduced `+0.000906` NLL drift on `wikipedia_en.txt` (`5.8446` vs `5.8393`). Executing `solve @ R` and `mqk @ Delta` in **exact FP32** (matching Blackwell TF32/FP32) alongside always-on power-of-2 dynamic scaling (`pow2_norm` targeting `[256, 512)`) eliminated **12×** of that drift (`+0.000075` NLL, `5.8397`) while removing barriers and staying at 3 CTAs/SM.
-- **Hybrid CUTLASS Volta prefill GEMM & vectorized epilogue (`prepared_cutlass.cuh`)**:
-  - Upgrades `VoltaGemm` to `GemmIdentityThreadblockSwizzle<8>` with hybrid **`128×128×32`** (`N >= 12288` or `M < 1024`) / **`128×256×32`** dispatch (`1,160 → 1,118 ms/chunk`, **85.4 TFLOPS** across all 256 prefill GEMMs at `M=2048`, up to `+20–30%` at `M=256–512`).
-  - Adds a vectorized `float4`/`bf16x4` **`volta_finish_gemm_vec4`** fast path for SwiGLU and residual-add (`REG:38–55 STACK:0`).
+## Measured performance (2026-12-17 evening, tier-1 build)
 
-### Decode & runtime path
+Single Tesla V100 PCIe 32 GB, memory clock 1053 MHz (over the stock 877.5 MHz), production config above, greedy. Decode rows measured 20:01–20:06 EST on the tier-1 build (engine restarted 19:57); cold prefill probe re-run in the same suite.
 
-- **Host-mapped DFlash2 gather weights**: keeps the 1.42 GiB token embedding and DFlash2 selector tables in pinned CUDA host memory so full 232K context + vision + 2 lanes fits inside 32 GB VRAM (`~31.2 GiB` peak).
-- **Single-graph CUDA graphs + async GDN fold**: runs DFlash2 proposal and target verification in a single fused CUDA graph (`--cuda-graph`) while overlapping GDN `replay_fold` asynchronously on a side stream via `cudaEventWaitExternal` (`commit` overhead `0.04–0.05 ms/round`).
-- **Load-time `VoltaQpn` prepacking & GroupMajor FP16 kernels**: prepacks all DFlash2 Q8/Q4 proposal weights (including `feature_projection` and 32-row-aligned shared `qkv`/`context_kv` slices) into coalesced quadpair-split-N layouts at load time (`draft` `4.42 ms/round` including context-KV append).
-- **Fused GroupMajor FP16 target verification**: fuses RMSNorm, sigmoid-mul, SiLU-gated RMSNorm, and GDN norm+control into GroupMajor FP16 activations feeding tuned `volta_gm_qpn` NVFP4/FP8 GEMMs (`720–813 GB/s` sustained, per-shape warp scheduling, `__ldcs` streaming loads, branchless NVFP4 scale rebias).
-- **8-lane subwarp GDN decode & BF16 linear state**: parallel `smem` Q/K normalization overlapped behind `__ldcs` state reads (`3` warp shuffles), single-wave `80×128` projected conv, `Tile=4` norm/control, native `sm_70` paged INT8 attention, and `--linear-state-dtype bf16` (FP32 internal recurrence with BF16 state storage, adding ~10.5K GPU KV tokens and halving host-cache state checkpoints).
+| Benchmark | Result | Notes |
+| --- | --- | --- |
+| Cold prefill probe | **4,805.3 tok/s** | 15,662-token digest prompt, 0% cache, 3.278 s; +0.6% over the pre-tier-1 4,775.2 |
+| 4-lane digest decode | **777.2 tok/s** aggregate | batch 4.00, step 36.4 ms, draft acceptance 87.0%; +6.6% over the 729.0 baseline; ~2.6–2.9× the original live C=4 baseline band (272–304 tok/s) |
+| 4-lane prose decode | **334.0 / 321.8 / 324.8 / 312.2 tok/s** per lane | step 23.3–25.1 ms, acceptance 32.3–34.3%; window average +1.4%, flat vs baseline; ~1.1–1.25× the original live baseline band |
+| 4×30K cached decode | **682.6 tok/s** per-lane aggregate | 167.7 / 164.4 / 171.2 / 179.3 tok/s per lane; +12.7% over the 605.6 baseline. Methodology caveat: the run lasted 3.2 s, shorter than the 5 s window grid, so window aggregates are not comparable; the per-lane sum is the comparable number |
+| 4×30K cold prefill | **4.09–4.92k tok/s** window aggregate | per-request 3.40–3.99k tok/s, TTFT 24.9–27.6 s |
+| Live batch-2 prose round | **17.1 → 16.1 ms** | ~5.7% per round, GDN fold A/B on the live server (overnight) |
 
-## Benchmarks
+The cold prefill probe progressed through the day: **4,458.7 tok/s** (overnight baseline, 04:55) → **4,475.6 tok/s** (MoE role-split + PLE read-ahead, `0908382e`) → **4,669.8 tok/s** (QSA fallback capacity + prefetch pipeline, `7ab37ddb`/`cabfdac4`) → **4,775.2 tok/s** (HC prefill v2, `e754f861`) → **4,805.3 tok/s** (tier-1 cherry-picks, `ce51cbc5`). The ~7k tok/s cold prefill target is not reached yet.
 
-All runs on a single **Tesla V100 PCIe 32 GB** (170 W, **stock 877.5 MHz HBM2**), **Swift 1.5 Qwen3.8 27B OrcaRouter NVFP4**, greedy (`temperature=0`), thinking off, 256 output tokens (decode sweeps), 232K context limit, `int8` KV, `8.59 GiB` host cache, vision, and 2 lanes.
+## 2026-12-17 optimization shift
 
-### Long-context prefill scaling & cache stability (`0 → 230K`)
+Eleven patches in six commits, plus six tier-1 upstream cherry-picks, all committed to `volta-bf16` and deployed: the live engine runs the tier-1 build, restarted 19:57.
 
-Incremental prefill across a single growing conversation (`prefill-chunk 2048`, DFlash2 `K=7` CUDA graphs, `bf16` linear state), comparing prior `68f0d17c` vs `5ed940b0` at stock 877.5 MHz:
+### `47c2da38` — overnight batch: GDN fold, QSA decode union, SWA split, calibration, KV bounds
 
-| Context band | Prompt tokens | New tokens | `68f0d17c` | **`5ed940b0`** | Speedup | Marginal prefill | Cumulative `0→N` | Tool-call decode |
-| --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
-| `0 → 32K` | 32,326 | 32,234 | 39.4 s | **31.5 s** | **1.25×** | **1,023.0 tok/s** | 0m 32s | 133.7 tok/s |
-| `32K → 64K` | 64,378 | 32,028 | 58.9 s | **39.3 s** | **1.50×** | **815.3 tok/s** | 1m 11s | 123.6 tok/s |
-| `64K → 100K` | 100,430 | 36,028 | 88.8 s | **53.8 s** | **1.65×** | **670.3 tok/s** | 2m 05s | 114.1 tok/s |
-| `100K → 125K` | 125,482 | 25,028 | 76.1 s | **44.5 s** | **1.71×** | **562.0 tok/s** | 2m 49s | 108.2 tok/s |
-| `125K → 150K` | 150,534 | 25,028 | 87.7 s | **50.0 s** | **1.75×** | **500.7 tok/s** | 3m 39s | 103.1 tok/s |
-| `150K → 175K` | 176,084 | 24,029 | 96.9 s | **54.0 s** | **1.80×** | **445.4 tok/s** | 4m 33s | 98.2 tok/s |
-| `175K → 200K` | 201,137 | 25,029 | 112.7 s | **62.3 s** | **1.81×** | **401.8 tok/s** | 5m 35s | 94.3 tok/s |
-| `200K → 230K` | 230,053 | 28,892 | 141.8 s | **76.3 s** | **1.86×** | **378.8 tok/s** | **6m 52s** *(was 11m 42s)* | 89.2 tok/s |
+**1. GDN input-projection batch fold + pair-fold** (`src/ops/linear_attention/gated_delta_net/input_conv/v100/qpn_conv_control.cu`)
 
-- **150K warm-cache & eviction stress (61 requests total)**: 21 warm continuations at ~150K–152K interleaved with 2 forced prefix edits, 2 approval interruptions, and 12 rounds × 2 competing 4.4K requests (~105K competing tokens) completed with **0 cache losses**, **0.99 s** median TTFT (`0.61–0.63 s` clean warm continuation, **1.12 s** worst, **0.23 s** exact repeat), and max **76** recomputed tokens.
-- **230K warm resumption & memory**: after two competing 4.4K requests at 230,122 tokens, warm continuation retained `230,046 / 230,122` cached tokens (**1.37 s** TTFT); peak VRAM stayed at **31,982 MiB**, peak server RSS **11.18 GiB**, and **0 KiB** swap.
+Folds batch rows into the token dimension so the FP8 weight codeset is read once per tile. Gate: `Tokens * BatchRows <= 8` uses the full fold; batch=4 tokens 3–4 use the pair-fold (2 batch rows per CTA, `grid.y=2`); tokens 5–8 stay on the legacy kernel. `NINFER_GDN_FOLD=0` reverts to legacy, `NINFER_GDN_FOLD=pair` selects the pair arm for A/B.
 
-### Speculative modes at 1K context (18 cold natural-text requests: 6 prompts × 3 repeats)
+- Bit-exact against legacy (18/18 plus pair checks). Fold kernels REG 62–90, STACK 0, LOCAL 0; pair fold<4,2> REG 87; 5 CTA/SM occupancy preserved.
+- Update t=1 b=4: 130 → 47 µs (**2.6×**). Record t=2 b=4: 127–133 → 48 µs (**2.6–2.7×**). Record t=4 b=2: 81–82 → 47 µs (**1.7×**). Record t=4 b=4: 130 → 74.75 µs (**1.74×**). Record t=3 b=4: 127–131 → 87 µs (**1.47×**).
+- Ungated fold at tokens=8 batch=4 was 10.7% slower than legacy (158.8 µs); the gate keeps legacy there (~138–143 µs).
+- Live A/B, batch-2 prose: step 17.1 → 16.1 ms.
 
-| Mode | Mean tok/s | Peak req | TTFT (ms) | tok/rnd | ms/rnd | target / draft / commit (ms) | Device KV |
-| --- | ---: | ---: | ---: | ---: | ---: | --- | ---: |
-| MTP4 (`--spec mtp -k 4 --cuda-graph`, fp32 state) | **72.47** | — | 1,151.8 | 3.018 | 42.68 | 36.05 / 5.79 / 0.64 | ~259K |
-| DFlash2 K=7 (`--cuda-graph`, `--linear-state-dtype fp32`, `68f0d17c`) | **103.96** | 155.99 | 1,098.2 | 3.626 | 34.86 | 30.08 / 4.55 / 0.05 | ~259K |
-| DFlash2 K=7 (`--cuda-graph`, `--linear-state-dtype bf16`, `68f0d17c`) | **105.65** | **156.81** | 1,103.1 | 3.666 | 34.70 | 30.09 / 4.42 / 0.04 | ~269.5K |
-| **DFlash2 K=7 (`--cuda-graph`, `--linear-state-dtype bf16`, `5ed940b0`)** | **104.84** | **153.37** | **1,042.7** | **3.640** | **34.71** | **30.09 / 4.42 / 0.05** | **~269.5K** |
+**2. SWA causal split (drafter)** (`src/ops/softmax_attention/sliding_window/plan.cpp`)
 
-`K=7` (`width <= 8`) stays within single-tile (`Tiles=1`) Volta HMMA verification and outperforms `K=11` (`100.8 tok/s`, `42.3 ms/rnd`) and `K=15` (`96.0 tok/s`, `38.4 ms/rnd`).
+Split rule `batch == 1: tokens == 1 ? 64 : 32`. Flat 64 at tokens >= 4 regressed, so only the tokens==1 case uses 64.
 
-### Context sweep (DFlash2 K=7, `--cuda-graph`, `bf16` linear state, 232K capacity)
+- Bit-identical everywhere else; 9/9 V100-native oracle cases.
+- tokens=1 batch=1: cold 32.77 → 27.12–27.63 µs (**+19–21%**), warm 26.62 → 23.55–23.60 µs (**+13%**).
 
-| Context | Mean prompt | Mean decode tok/s | TTFT (`68f0d17c` → `5ed940b0`) | Prefill tok/s | ms/rnd | target / draft / commit (ms) |
-| --- | ---: | ---: | --- | ---: | ---: | --- |
-| Short (6 reqs) | 40 tok | **98.83** | `132.2 →` **127.9 ms** | 313.2 | 33.7 | 29.4 / 4.1 / 0.05 |
-| 1K (18 reqs) | 1,044 tok | **104.84** | `1,103.1 →` **1,042.7 ms** | 1,001.2 | 34.71 | 30.09 / 4.42 / 0.05 |
-| 6K (6 reqs) | 5,915 tok | **91.01** | `5,805.2 →` **5,316.8 ms** | **1,112.5** | 35.1 | 30.5 / 4.4 / 0.05 |
-| 24K (6 reqs) | 24,088 tok | **81.88** | `27,788.9 →` **23,339.9 ms** *(+19.1%)* | **1,032.2** | 37.0 | 32.3 / 4.5 / 0.05 |
+**3. DFlash2 calibration budget + telemetry** (`src/models/common/speculative/calibration.h`, `src/runtime/engine/speculative_calibration.h`, `src/serve/metrics.cpp`, `src/serve/operational_log.cpp`)
 
-- **2-stream concurrency** (`--max-concurrency 2`, 2×256 tokens): **156.67 tok/s** aggregate (`78.03 + 78.82 tok/s`, peak VRAM `31,982 MiB`).
+- Calibration `budget_ms` 6500 → **15000**; first-anchor grace gate `kFirstAnchorGrace = 4.0` so a slow cold boot always lands anchors; WARN line when calibration ends with 0 anchors; `shared_pages` exported in `ninfer_ple_rows_total`.
+- Fixes the silent zero-anchor boot failure seen on 3 of 17 boots (2026-12-10 17:53, 2026-12-13 21:54, 2026-12-14 22:06). The budget is global across the families sharing `CalibrationConstraints` (qwen4, qwen3_5, glm5next, inkling2).
 
-### Qwen4-35B-A3B (NVFP4 MoE + 1M QSA + GDN + HC-Mix + NF4 PLE + Vision + DFlash2 K=7)
+**4. QSA decode BlockUnion** (`src/ops/softmax_attention/qsa/sparse_gqa/v100/plan.cpp`)
 
-Native Volta (`sm_70`) port and `HMMA.884` tensor-core optimization of **Qwen4-35B-A3B** (`Qwen4MoeForCausalLM`: 40 layers, 256 routed NVFP4 experts top-8 + FP8 shared expert, 4-stream Hyper-Connections `hc::mix`, 10 QSA 1M-context sparse-GQA layers `q16/kv2` + 30 GDN `8192`-channel linear-attention layers, 10M-row 10.9 GiB NF4 Per-Layer Embedding table, Vision encoder, MTP, and 5-layer SWA DFlash2 `K=7` with both `full` FP8 and `optimized` Q4 proposal heads). Works directly with the standard upstream `qwen4_35b_a3b.ninfer` artifact (**31.86 GiB**, zero repacking).
+Routes realistic decode shapes onto the shared 8-query `BlockUnion` kernel. Gate: `union_decode = full_prefix && fp8 && tokens >= 4 && (tokens % 8 == 0 || (tokens < 8 && queries == tokens))`, with instance condition `if ((union_grid && !prefix) || union_decode)` so the gate is bucket-invariant for CUDA-graph capture.
 
-**Volta `sm_70` optimizations (`90ecc8db` → `d7c6822c` → `87768df3` → `f48126e0` → `b5b28e71`, all audited `STACK:0 LOCAL:0`):**
-- **Load-time in-place `VoltaQpn` FP8/Q8/Q4 prepacking, `volta_direct_qpn` Split-K / 4-warp (`qwen4/load.cpp`, `prepared_qpn.cuh`, `prepared.cu`, `fused.cu`)**: prepacks all eligible FP8 dense linears, `output_head`, and DFlash2 Q8/Q4 weights in place on GPU at load time (bounded 128 MiB scratch, zero artifact repacking) and converts BF16 activations inline in registers (`REG:63–76 STACK:0`) with exact per-token FP32 overflow/underflow fallback — plus **`SplitK=4, Warps=4`** (`256` CTAs across all 80 SMs) on `N <= 2048, K >= 4096` out projections and **`Warps=4`** single-wave scheduling on `N >= 4096` QSA QKV (`54.1 → 47.6 µs`).
-- **Native Volta QPN `HMMA.884` FP8 proposal head (`linear/topk/fp8/v100/small.cu`)**: processes 128 rows/CTA (4×32 QPN tiles, `kBlk=4` prefetch, bitonic Top-16 merge, `REG:64 STACK:0`), streaming the prepacked 509 MB FP8 head at **~900 GB/s** (`6.85 ms → 1.65 ms → 567 µs/call`, **12.1×** total speedup over baseline).
-- **Native Volta `HMMA.884` QSA `sparse_gqa` + `BlockUnion` (`v100/volta_hmma_q16.cu`, `v100/plan.cpp`)**: replaces scalar-emulated FP16 MMA with hardware `HMMA.884` (`REG:144–147 STACK:0`), branchless 6-instruction FP8 E4M3 + UE8M0 dequantization, transposed `V_t[256][N+8]` (`LDS.128`, zero bank conflicts), and 8-query KV-sharing `BlockUnion` — cutting 8K prefill QSA **17.5×** (`3,525 → 201 ms`) and cutting decode QSA **~2.8×** (`149 → 43 µs/call`).
-- **Native Volta `HMMA.884` causal drafter SWA (`softmax_attention/sliding_window/volta.cuh`)**: replaces the scalar FP32 drafter sliding-window attention (`q16/kv2`, window `2048`) with hardware `HMMA.884` context tiles (`REG:122 STACK:0`, 96 KiB SMEM carveout = 2 CTAs/SM) and an exact FP32 causal query tile — **`16.1 µs/call`** at short context and **`25.3 µs/call`** at full 2K window (**~10×** faster, saving ~`1.05 ms/round` on 3K+ prompts).
-- **Fused GDN `input_proj + conv1d/SiLU/split + control` (`gdn/input_conv/v100/qpn_conv_control.cu`, `gdn/control/bf16/n64_k2048.cu`)**: single 4-warp launch (`400` CTAs = exact `5.0` CTAs/SM, `REG:62–90 STACK:0`) fusing `VoltaQpn` FP8 projection, conv1d/SiLU/split, `z`, and 64-row BF16 `gdn_control` at **`42.6 µs/call`** (`591 GB/s`, eliminating 60 launches/pass), plus coalesced `tiled_gemv_kernel` for standalone `1 <= T <= 32` control projections.
-- **Fused Hyper-Connections `hc::mix` FP8 (`gated_residual/mix/fp8/v100/h2048.cu`)**: 2-kernel fused GEMV for `m <= 2` (`combine_norm + down + inject` → `reduce + up`) and 3-kernel fused `HMMA.884` pipeline for `3 <= m <= 16` (`hc_combine_norm_inject_fp16` in-place + atomic `down_sum` → pure FP16 `hc_down_hmma_small` `7.8 µs` → zero-barrier half-warp `hc_up_hmma_fused` `13.8 µs` hidden under HBM2 prefetch, eliminating all 80 `hc_down_reduce` launches/pass), plus `SplitK=4` `hc_down_prefill`.
-- **Fused Non-Persistent 8-CTA/SM NVFP4 `h2048_i512_e256_k8` MoE (`nvfp4/v100/h2048_i512_e256_k8.cu`, `routing/route.cu`, `87768df3`)**: fuses router + shared `gate_up` + `prepare_bf16_to_fp16` (`16.2 µs`) and shared `down` + zero `routed_sum`/`prod_max` + register-bitonic `select_experts<FixedIndices=true>` + `group_small` (`12.9 µs`, **0 `cudaMemsetAsync`** in decode); runs non-persistent 1-tile-per-CTA `grouped_gate_up_decode_v100` (`8,808 B` SMEM) and 64-row `grouped_down_decode_v100` (`9,320 B` SMEM) at **`REG:64 STACK:0 LOCAL:0`** and `__launch_bounds__(128, 8)` (**8 CTAs/SM**, default L1/SMEM carveout with `__noinline__` fallback helpers and overlapped `load_w(0)`), cutting cold-cache `complete ind M=8` by **-11.7%** (`314.4 → 277.5 µs`, `385.0 GB/s`), `complete corr M=8` by **-7.0%** (`248.8 → 231.4 µs`), `routed ind M=8..64` by **-4.3% to -7.4%** (up to **`512.6 GB/s`** at `M=32`), and Qwen4 DFlash2 decode by **`-0.28 ms/round`** (`16.39 → 16.11 ms/rnd`); plus 96 KiB SMEM dual-tile prefill (`BN=32` / `BN=64`).
-- **Context-lookup n-gram drafting (`--lookup-ngram` / `--lookup-draft-tokens`, `f48126e0`)**: zero-overhead trailing n-gram continuation matcher across prompt + output (`context_lookup.h`) supporting both **standalone** (`--spec none --lookup-ngram N`, zero drafter weights, `+600 MiB` extra KV VRAM) and **hybrid** (`--spec dflash2/mtp --lookup-ngram N`) modes, with full CUDA-graph replay, immediate Host/Disk PLE handoff (`PleDriver::require_lookup`), and exact lossless target verification (`Vocabulary::accept`).
-- **ZFS ARC-aware Host RAM PLE (`core/device_memory.cpp`)**: includes reclaimable Linux OpenZFS ARC (`size - c_min`) alongside `/proc/meminfo` `MemAvailable`, letting `ple_placement = "auto"` keep the 10.7 GiB NF4 PLE table in Host RAM on 32 GiB ZFS hosts (eliminating `~875 ms` of Disk PLE stalls in 8K prefill: **`2.82k → 4.31k tok/s`** wall).
-- **Lossless Volta SMEM swizzles, PLE 3-chain conv, & Qwen4 async GDN fold (`b5b28e71`, GPT-6.3 Astra 0 P0 / 0 P1 verified)**:
-  - *NVFP4 MoE & HC-Mix FP8*: bijective `w_s`/`u_s`/`partial` SMEM bank-conflict swizzles preserving decode `REG:64/63 STACK:0 LOCAL:0` (`-191 µs/rnd` MoE, `-64 µs/rnd` HC-Mix), `!s_fb` and retained-`u_bf` fallback correctness fixes, 1-CTA/token `prepare_bf16_to_fp16`, unioned `SmallM` SMEM (`11,912 → 8,560 B`), early `w_inj` prefetch before RMS barrier, batched fused HC HMMA through `M=32`, and `T=1` vs `T=2` GEMV specialization.
-  - *QPN / Q8 / TopK / QSA / PLE*: single-CTA `tok_max` tracking in `volta_direct_qpn_splitk` (`-105 µs/rnd`, **-10.9%**), warp-local split-K reduce, exact `__byte_perm` Q8 unpack (`-31 µs/rnd`, **-6.7%**), 5-stage bitonic Top-16 merge, odd-partition QSA indexer & ragged-prefix grid fixes, `Warp1`/`Warp2` QSA merge scaling, and 3-chain dilation-3 PLE `gate_conv_record_v100_kernel` (`32,916 → 8,340 B` SMEM, avoiding the >32 KiB carveout switch; `63.4 → 28.3 µs`, **-55.4%**).
-  - *Qwen4 async GDN fold (`qwen4/program/`)*: forks `linear_fold_kernel` (`~145 µs`) onto a dedicated non-blocking `gdn_fold_stream_` *after* commit work completes, using dedicated host/device metadata and `cudaEventWaitExternal` target graph joins so `linear_fold_kernel` fills the idle host gap + overlaps DFlash2 proposal (completing `1.55 ms` before next Layer 0).
+- The first deploy failed at boot (`FATAL: context bucket changed the kernel slice length`: bucket K2 used Mma (2 kernel nodes) while K8..M1 used BlockUnion (5 nodes), and graph bucket capture requires equal node counts); the bucket-invariant gate resolved it.
+- **32–69% faster** on realistic decode shapes: batch-4 shared 461.8 → 149.5 µs (67.6%), batch-2 shared 278.6 → 116.7 µs (58.1%), tokens 64 686.1 → 209.9 µs (69.4%). Estimated ~3.1 ms per round at batch 4.
+- Selection ids/counts exact; output differs by 1–2 bf16 ulp (accumulation order). Do an offline PPL spot check at the next maintenance window.
 
-*End-to-end optimization gain on Qwen4-35B-A3B (`1053 MHz`, Host RAM PLE): 8K prefill **`976 → 4,310 tok/s` (`4.42×` wall speedup, `8.4 s → 2.1 s`)**; DFlash2 `K=7` per-round latency **`47.5 → 15.0–15.1 ms/rnd` (`~3.15×`, down from `19.8 ms` in `0fcf6714` and `15.5 ms` in `f48126e0`; `13.7 ms/rnd` adaptive)** (up to **`422–436 tok/s`** on code, **`210–223 tok/s`** on prose, **`222.5 tok/s`** at 3K full SWA); ordinary `T=1` **`74.5 → 119.4 tok/s` (`+60.3%` vs baseline, `+29.8%` vs `0fcf6714`)**.*
+**5. Context-KV materialize launch bounds** (`src/ops/kv_cache/context_materialize/volta.cuh`)
 
-*Key Volta `sm_70` microarchitecture findings (`nsys`-verified):*
-- *Unified 128 KiB L1/SMEM trade-off & default carveout in NVFP4 MoE*: double-buffering `smem.w_s[2]` (`18.4 KiB` SMEM, requiring `96 KiB` SMEM / `32 KiB` L1 carveout) regressed `grouped_gate_up` + `grouped_down` by `+121 µs/round` compared to single-buffered `8.8–9.3 KiB` SMEM. Switching both decode kernels to non-persistent 1-tile-per-CTA at `REG:64`, `__launch_bounds__(128, 8)` (**8 CTAs/SM**) with **default L1/SMEM carveout** (avoiding `cudaSharedmemCarveoutMaxShared` carveout transitions between MoE and surrounding 32 KiB layers) cut cold-cache `complete ind M=8` by a further **-11.7%** (`314.4 → 277.5 µs`, `385.0 GB/s`) and end-to-end Qwen4 decode by `-0.28 ms/round` (`16.39 → 16.11 ms/rnd`).
-- *SIMT vs `HMMA.884` crossover in Hyper-Connections*: fused 2-kernel SIMT GEMV is optimal for `m <= 2` (`+27.5%` at `T=1`), while at `3 <= m <= 16` redundant SIMT `combine_norm` regressed HC to `51.0 µs/call` vs `28.9 µs/call` with in-place `hc_combine_norm_inject_fp16` + pure FP16 `HMMA.884` `down` (`7.8 µs`) + zero-barrier half-warp `hc_up_hmma_fused` (`13.8 µs`, hidden under HBM2 prefetch).
-- *Single-wave CTA geometry on 80 SMs*: switching 8-warp 2-wave kernels to 4-warp single-wave grids (`400 = 80×5` CTAs on GDN `qpn_conv_control`, `308` CTAs in 1 wave on QSA QKV, and `64×4 = 256` Split-K CTAs on `N=2048, K=4096` dense out projections) eliminated tail waves and boosted both `T=1` (`+3.8%`) and non-graph `m=8` decode throughput (`+11.9%`).
+One line: `__launch_bounds__(128, (Tiles == 1 && UseGm) ? 8 : 4)` → `__launch_bounds__(128, 4)`.
 
-**Measured live serving performance on Tesla V100 PCIe 32 GB** (`ninfer-serve`, `qwen4_35b_a3b.ninfer`, Vision + adaptive DFlash2 `K=7` `full`, `fp8` KV, `fp32` linear state, `max_context = 262,144`, `C=4`, `9.36 GiB` device KV ≈ **`884.7K` KV tokens / `~3.4 × 262K`**, greedy `temperature=0`; stock `877.5 MHz` measured on `90ecc8db` Disk PLE, `1053 MHz` updated on **`0fcf6714` Host RAM PLE + `host_capacity = 0B`**):
+- Bit-identical (0 differing bytes across widths 4/8/16/32 at batch 1). REG 64 → 101/105, STACK 0, SHARED 4096; 4 CTA/SM occupancy preserved.
+- Columns 4: 169.0 → 142.3 µs (**15.8%**), columns 8: 171.0 → 143.4 µs (**16.2%**), columns 16 unchanged. ~26 µs per round.
 
-| Workload / Context (`ninfer-serve`, DFlash2 `K=7` `full`) | Stock **877.5 MHz** (`90ecc8db`, Disk PLE) | Overclocked **1053 MHz** (**`0fcf6714`**, Host PLE) | Notes |
-| --- | ---: | ---: | --- |
-| Short Prose (`58` tok, 256 gen) | **92.7 tok/s** (`84 ms` TTFT) | **125.1 tok/s** (`83 ms` TTFT) | `+27.5%` vs `90ecc8db` @ 1053 MHz |
-| Reasoning / Thinking (`116` tok, 512 gen) | **177.3 tok/s** (`134 ms` TTFT) | **216.9 tok/s** (`108 ms` TTFT) | `2.46 s` total for 512 tok |
-| Code Copy-Edit (`180` tok, 180 gen) | **236.2 tok/s** (`152 ms` TTFT) | **299.7 tok/s** (`135 ms` TTFT) | `0.73 s` total (**~300 tok/s** live HTTP) |
-| Cold `1.9K × 3` Prefill / Decode (`1,870–1,945` tok) | **3,981** / **147.0 tok/s** | **4,305** / **201.7 tok/s** | `452 ms` mean TTFT (`+30.1%` decode) |
-| Cold `15K` Prefill / Decode (`14.5K–15.1K` tok) | **3,897** / **185.3 tok/s** | **4,110** / **210.0 tok/s** | `3.66 s` TTFT |
-| Cold `30K` Prefill / Decode (`29.2K–30.3K` tok) | **3,697** / **134.2 tok/s** | **3,892** / **147.1 tok/s** | `7.78 s` TTFT |
-| Cold `60K` Prefill / Decode (`58.5K–60.5K` tok) | **3,455** / **121.8 tok/s** | **3,624** / **135.8 tok/s** | `16.68 s` TTFT |
-| **Cold `121K` Prefill / Decode (`117K–120.8K` tok)** | **3,164** / **103.8 tok/s** | **3,303** / **152.8 tok/s** | **`152.8 tok/s` decode at 121K**, `36.6 s` TTFT |
-| Vision 256×256 PNG + DFlash2 `K=7` | **120.9 tok/s** (`425 ms` TTFT) | **153.5 tok/s** (`372 ms` TTFT) | 4/4 quadrants exact |
-| 2-Stream Concurrent (`C=2`) | **142.6 tok/s** wall (`107 + 74`) | **200.5 tok/s** wall (`127 + 106`) | `+18.2%` vs `90ecc8db` @ 1053 MHz |
-| **4-Stream Concurrent (`C=4`)** | **155.0 tok/s** wall (`39–45` × 4) | **227.0 tok/s** wall (`61–65` × 4) | **`+36.7%` vs `90ecc8db` @ 1053 MHz** |
+### `50f66d8e` — QSA union prefill
 
-**CLI Mode Comparison (`apps/ninfer`, FP8 KV, FP32 linear state, Host RAM PLE, CUDA graphs, greedy `temperature=0`, 256 max tokens, `1053 MHz` HBM2 — A/B `0fcf6714` vs `d7c6822c`):**
+**6. QSA union prefill: key/value prefetch, page-resolve pipelining, correctness barrier** (`src/ops/softmax_attention/qsa/sparse_gqa/v100/volta_hmma_q16.cu`)
 
-| Mode | Prompt | `0fcf6714` | **`d7c6822c`** | Step Latency (`ms/step`) | Speedup |
-| --- | --- | ---: | ---: | ---: | ---: |
-| Ordinary `T=1` (`--spec none`) | Prose (`70` tok) | `92.0 tok/s` | **`117.3 tok/s`** | `10.87 →` **`8.53 ms`** | **+27.5%** |
-| Ordinary `T=1` (after 8K prefill) | 8K (`8,407` tok) | `85.9 tok/s` | **`105.4 tok/s`** | `11.64 →` **`9.49 ms`** | **+22.7%** |
-| DFlash2 `K=7` `full` (FP8 head) | Prose (`70` tok) | `163.8 tok/s` | **`222.9 tok/s`** | `19.54 →` **`15.73 ms`** | **+24.2% step** (`AL 3.49`) |
-| DFlash2 `K=7` `full` (FP8 head) | Reasoning (`67` tok) | `212.5 tok/s` | **`293.1 tok/s`** *(333.7 in `56f7ba5c`)* | `19.12 →` **`15.60 ms`** | **+22.6% step** (`AL 4.55`) |
-| DFlash2 `K=7` `full` (FP8 head) | Code Edit (`194` tok) | `346.8 tok/s` | **`421.7–436.1 tok/s`** | `19.95 →` **`16.31 ms`** | **+22.3% step** (`AL 7.08`) |
-| DFlash2 `K=7` `optimized` (Q4 head) | Code Edit (`194` tok) | `350.2 tok/s` | **`429.9 tok/s`** | `19.76 →` **`16.09 ms`** | **+22.8%** (exact `AL 6.89`) |
-| DFlash2 `K=7` `full` (Full 2K SWA) | 3K (`3,137` tok) | `171.0 tok/s` | **`222.5 tok/s`** | `21.70 →` **`17.43 ms`** | **+24.5% step** (`AL 3.86`) |
-| 8K Prefill (`prefill-chunk 4096`) | 8K (`8,407` tok) | `4.30k tok/s` | **`4.31k tok/s`** | — | **+0.2%** |
-| Decode-path PPL (`context=8`, `m=8`) | 593 scored tok | `5.177 NLL` (`302.6 tok/s`) | **`5.188 NLL` (`386.3 tok/s`)** | lossless | **+27.7% score rate** |
+- **7–8% faster** on union prefill shapes; lossless by construction, with a correctness barrier against the synchronous path.
 
-**Context-Lookup N-Gram Drafting (`f48126e0`, `ninfer-serve`, Qwen4-35B-A3B, Host RAM PLE `10.7 GiB`, CUDA graphs, FP8 KV, FP32 linear state, greedy `temperature=0`, 256 gen tokens, `1053 MHz` HBM2 — 100% exact-match output across all 5 modes):**
+### `0908382e` — MoE role-split prefill + PLE read-ahead
 
-| Serving Mode | Verbatim JSON | C++ Code Refactor | Open Prose | GPU Weights | Notes |
-| --- | ---: | ---: | ---: | ---: | --- |
-| `--spec none` (`T=1` baseline) | `116.7 tok/s` (`8.57 ms/st`) | `116.8 tok/s` (`8.56 ms/st`) | `117.8 tok/s` (`8.49 ms/st`) | `19.6 GiB` | Ordinary single-token decode |
-| `--spec none --lookup-ngram 5` (`K=7`) | **`437.8 tok/s`** (**3.75×**, `AL 7.26`) | **`325.6 tok/s`** (**2.79×**, `AL 6.73`) | **`117.7 tok/s`** (`0.0%` reg) | `19.6 GiB` | Zero drafter weights (`+600 MiB` KV); `397.9 tok/s` at `T=0.7` |
-| `--spec none --lookup-ngram 5 --lookup-draft-tokens 15` | **`497.7 tok/s`** (**4.26×**, `AL 13.00`) | **`330.8 tok/s`** (**2.83×**, `AL 10.62`) | **`117.4 tok/s`** (`-0.3%`) | `19.6 GiB` | **~500 tok/s** with zero neural drafter |
-| `--spec dflash2 -k 7 --proposal-head full` | **`466.4 tok/s`** (`16.57 ms/rnd`, `AL 7.73`) | **`454.8 tok/s`** (`16.49 ms/rnd`, `AL 7.70`) | **`210.0 tok/s`** (`15.18 ms/rnd`, `AL 3.19`) | `20.2 GiB` | Best general-purpose default |
-| `--spec dflash2 -k 7 --proposal-head full --lookup-ngram 5` | **`491.8 tok/s`** (**+5.4%**, `15.25 ms/rnd`) | `416.0 tok/s` (`15.32 ms/rnd`, `AL 6.51`) | `203.8 tok/s` (`14.89 ms/rnd`, `AL 3.06`) | `20.2 GiB` | Skips neural drafter on hits (`-1.3 ms/rnd`); `474.7 tok/s` at `T=0.7` |
+**7. MoE role-split `gate_up` prefill kernels** (`src/ops/moe/kernels/cuda/block_scaled/nvfp4/v100/h2048_i512_e256_k8.cu`)
 
-*Empirical trade-off*: standalone `--spec none --lookup-ngram 5 [--lookup-draft-tokens 15]` delivers a **2.8–4.3×** speedup on copy/edit/tool-echo workloads with **zero prose regression** and **zero neural drafter VRAM**. When DFlash2 is already enabled, pure DFlash2 remains the best general-purpose default because its neural context awareness predicts semantic edits (`buf → ring_buffer`, `AL 7.70`) better than blind n-gram copying (`AL 6.51`), while hybrid `--spec dflash2 --lookup-ngram 5` shines on pure verbatim copy/JSON echo (**491.8 tok/s**, `-1.3 ms/rnd`).
+- bn32: **+5.0–5.2%** at m=256/512; bn64: **+1.8%** at m=1024; neutral at m=2048. Bit-identical output.
 
-**Astra 6.3 Lossless Kernel & Async GDN Fold A/B (`f48126e0` → `b5b28e71`, `swift_qwen4_35b_a3b.ninfer`, Host RAM PLE, CUDA graphs, FP8 KV, FP32 linear state, greedy `temperature=0`, `1053 MHz` HBM2):**
+**8. PLE disk read-ahead prefetch** (`src/models/qwen4/program/execution.cpp`, `src/models/qwen4/program/planning.cpp`)
 
-| Benchmark / Metric | Baseline (`f48126e0`) | **Optimized (`b5b28e71`)** | Delta |
-| --- | ---: | ---: | ---: |
-| Clean DFlash2 `K=7` `full` (`ms/rnd`, interleaved) | `15.46–15.56 ms/rnd` | **`14.99–15.15 ms/rnd`** | **`-405 to -477 µs/rnd` (+2.7–3.2%)** |
-| Identical-round DFlash2 `K=7` (`81 rds`, `AL 3.15`) | `204.4 tok/s` | **`210.9 tok/s`** | **+3.18%** |
-| `nsys` steady-state median wall / kernel sum | `16,733 / 15,673 µs` | **`15,407 / 14,918 µs`** | **`-1,326 / -755 µs/rnd`** |
-| Ordinary `T=1` (`--spec none`, CUDA graph) | `117.4–118.5 tok/s` | **`119.4 tok/s`** | **+0.8–1.7%** |
-| 3.6K Prefill (`3,598` tok, `prefill-chunk 4096`) | `886 ms` (`4.06k tok/s`) | **`857 ms` (`4.20k tok/s`)** | **+3.4%** |
-| `wikipedia_en.txt` `8K/4K` PPL (2-run avg) | `1.83534 NLL` (`6.2672 PPL`) | **`1.83549 NLL` (`6.2682 PPL`)** | Lossless (`+0.00015 NLL`); **+2.2–5.3% score rate** (`3,120 → 3,188 tok/s` warm) |
-| Live `ninfer-serve` (`C=4`, `262K` / `~891.3K` KV, adaptive `K=7`) | — | **`185.1 tok/s`** (`53.1 ms` TTFT) | **`13.72 ms/rnd`** across 63 rounds |
+Issues the next chunk window's PLE reads as optional reads drained behind current GPU work. Env knobs `NINFER_PLE_IO_DEPTH` and `NINFER_PLE_CACHE_MIB` (unset keeps the defaults: io_depth 128, cache 64 MiB).
 
-- **Perplexity (`ninfer-perplexity`, `8K/4K` windows, `prefill-chunk 4096`, `fp8` KV, Host RAM PLE)**:
-  - `qwen4_35b_a3b.ninfer` — `wikipedia_en.txt` (`2,835` scored tokens): **PPL `6.3607`** (`1.850143` NLL, **`2,377.4 tok/s`**); `ninfer-ppl-1m-v1 / quick` (`261,161` scored tokens across 4 domains): **PPL `4.6149`** (`1.529291` NLL, **`1,851.4 tok/s`** — `chinese_reference 5.656`, `english_long_form 7.633`, `english_reference 6.444`, `ninfer_code 1.617`).
-  - `swift_qwen4_35b_a3b.ninfer` (`b5b28e71`) — `wikipedia_en.txt` (`2,835` scored tokens, 2-run avg): **PPL `6.2682`** (`1.83549` NLL, **`3,188.0 tok/s`** warm / **`2,364.6 tok/s`** cold) vs `f48126e0` **PPL `6.2672`** (`1.83534` NLL, `3,119.6 tok/s` warm / `2,245.3 tok/s` cold).
+- Numerically identical; cold prefill measured **4,475.6 tok/s** with both patches.
 
-See [examples/configs/v100-qwen4-35b-a3b.toml](examples/configs/v100-qwen4-35b-a3b.toml) for the full 4-lane serving config. Setting `host_capacity = "0B"` avoids pinning an unused ~8.6 GiB host spillover cache when the `9.36 GiB` GPU KV pool already holds **~884.7K FP8 tokens (`~3.4 × 262K`)**, leaving maximum RAM headroom for the 10.7 GiB Host RAM PLE table.
+### `7ab37ddb` — QSA fallback capacity
 
-### Inkling-2-Mini (48-layer looped MoE + PE-Lang Vision + DSpark K=7)
+**9. QSA fallback union cap2048** (`src/ops/softmax_attention/qsa/sparse_gqa/arguments.h`, `.../v100/volta_hmma_q16.cu`)
 
-Native Volta (`sm_70`) port and `HMMA.884` tensor-core optimization of **Inkling-2-Mini** (`Inkling2ForCausalLM`, `NVFP4_MUL` layers 0–19 + `MXFP8` layers 20–23, 128 routed experts top-8, BF16 dense/Vision/DSpark projections, relative-position SWA + FP8 global attention, 23-layer PE-Lang ViT Vision, and 3-layer DSpark `K=7` + Markov RNN speculative decoder). Works directly with the upstream `inkling2_mini.ninfer` artifact (**18.89 GiB**, no repacking).
+Eight top-512 selections union to more than 1280 four-token blocks once the visible history passes ~4K tokens, so prefill chunks 2+ fell off the shared union kernel onto the single-query fallback. V100-only union capacity 1280 → **2048** (`#if NINFER_TARGET_V100`; other targets keep 1280), and `classify_tiles_volta` grows its hash 2048 → **4096** slots to match.
 
-**Volta `sm_70` optimizations (`fc1e7eb6`):**
-- **Softcap MoE (`NVFP4_MUL` + `MXFP8`, `h=2304, i=1152, e=128, k=8`)**:
-  - Decode (`T <= 128`, `columns=8`): 100%-coalesced 128B `__ldcs` 8-thread/pair `gate_up` and 64B 4-thread/row `down` fast paths (`count <= 2`) plus warp-interleaved `K=128` L2-aligned Volta `HMMA.884` (`count >= 3`) — cutting NVFP4 `gate_up` `247 → 230 µs`, NVFP4 `down` `152.5 → 123.5 µs` (`-19%`), and MXFP8 `gate_up` `401 → 310 µs` (`-23%`).
-  - Prefill (`T > 128`, `columns=64`, `kV100SliceTokens=2048`): 2D SMEM-staged `BM=128, BN=64` Volta `HMMA.884` (`BK=64` NVFP4 / `BK=32` MXFP8) with `__ldg` L2 weight reuse and exact FP32 dynamic-range fallback — cutting 13K NVFP4 MoE prefill **2.14×** (`4,384 → 2,051 ms`) and MXFP8 prefill **1.70×** (`490 → 288 ms`).
-- **Native Volta `HMMA.884` `loop_message` (`loop_message/v100/normalize.cu`)**: fuses `inv_rms`, `down_hmma` (`decode`/`prefill`), deterministic split reduction (`v100_reduce_latent_kernel<36|18>`, eliminating 72×/36× redundant reductions), and `up_blend` (`REG:19–116 STACK:0`) — **2.87×** faster prefill (`863 → 301 ms`) and **~3×** faster decode (`down` `23.7 → 6.2 µs`, `up_blend` `20.0 → 8.1 µs`).
-- **Native Volta `markov::logits` (`logits_add_softcap.cu`)**: coalesced 128B `__ldcs` GEMV (`batch=1`, `REG:48–56 STACK:0`, **804 GB/s** sustained HBM2) and Volta `HMMA.884` (`batch>=2`, `REG:86–99 STACK:0`) — **-40.2%** (`213 → 127 µs`, cutting DSpark `K=7` draft latency `3.71 → 3.18 ms/rnd`).
-- **Zero-workspace BF16 Volta `HMMA.884` (`bf16_a16_volta_hmma.cuh`)**: covers all 18 Inkling-2-Mini / DSpark / Vision BF16 shapes across `linear`, `linear_split`, `linear_pair`, `linear_bias`, `linear_swiglu`, and `topk_sigmoid_route`, with `Warps=16` (`N<=2560`), `Warps=8` (`N<=5120`), and `Warps=4` (`N>5120`, `lm_head` **796 GB/s** HBM2) split-K `__ldcs` QPN decode, fused `grid.z=2` `bf16_volta_qpn_pair_kernel` (**2.18×** on K/V pairs), and single-buffered 15 KB `__ldg` 2D `HMMA.884` prefill GEMM.
-- **12-warp `96×64` Volta Relative Attention (`v100/hmma_tiled.cuh`) + DSpark `group3` (`group3_volta.cuh`)**: doubles SM occupancy (`12 warps/SM`, `REG:165–168 STACK:0 LOCAL:0`) with register-prefetched XOR-swizzled K/V, register-shuffled `P` (zero `p_s` SMEM), and dedicated `bias_s` in 73 KB dynamic SMEM (**1.48×** faster on both FP8 Full and BF16 SWA prefill, `1,091 → 736 ms` at 13K), plus empty-split fast-exit on idle decode splits.
+- **+1.5–2% prefill.**
 
-**Measured serving performance on Tesla V100 PCIe 32 GB** (`inkling2_mini.ninfer`, `fp8` global KV, `bf16` SWA KV, CUDA graphs, adaptive DSpark `K=7`, 4 lanes, greedy `temperature=0`, **stock 877.5 MHz HBM2**, `31,842 MiB` peak VRAM):
+### `cabfdac4` — QSA fallback prefetch pipeline
 
-| Workload / Mode | Prior (`9d12ed6f`) | **Optimized (`fc1e7eb6`)** | Gain / Notes |
-| --- | ---: | ---: | --- |
-| Short Prose (`53` tok, ~235 gen) | 64.72 tok/s | **73.36 tok/s** | **+13.4%**, `TTFT 132.7 → 120.1 ms` |
-| Code Copy-Edit (`217` tok, ~200 gen) | 142.92 tok/s | **151.03 tok/s** | **+5.7%**, `37.8 → 32.9 ms/rnd` (`29.5` tgt / `2.9` drf) |
-| 1.6K × 3 Cold Decode (`1,589` tok) | 98.45 tok/s | **106.29 tok/s** | **+8.0%**, `38.5 → 35.8 ms/rnd` (`32.2` tgt / `3.2` drf) |
-| 1.6K × 3 Cold Prefill (`1,589` tok) | 1,522.6 tok/s | **2,437.9 tok/s** | **1.60×** (`TTFT 1,043.6 → 651.8 ms`) |
-| Medium Prefill (`9.1K` tok) | 1,598.1 tok/s | **2,689.9 tok/s** | **1.68×** (`TTFT 5.69 → 3.38 s`), decode **106.17 tok/s** |
-| Long Prefill (`16.6K` tok) | 1,545.4 tok/s | **2,609.6 tok/s** | **1.69×** (`TTFT 10.75 → 6.37 s`), decode **96.00 tok/s** (`+14.8%`) |
-| 33.3K Cold Prefill (`33,293` tok) | — | **2,439.4 tok/s** | `TTFT 13.65 s`, decode **99.73 tok/s** (`40.7 ms/rnd`) |
-| Vision 256×256 PNG + DSpark `K=7` | 140.40 tok/s | **159.17 tok/s** | **+13.4%**, `TTFT 175.5 → 168.8 ms` (4/4 quadrants) |
-| 2-Stream Concurrent (`C=2`) | 89.58 tok/s wall | **107.43 tok/s wall** | **+19.9%**, `61.4 + 61.0 tok/s` (`122.4` active sum) |
-| 4-Stream Concurrent (`C=4`) | 138.73 tok/s wall | **157.16 tok/s wall** | **+13.3%**, `42.5–46.3` × 4 (**180.4 tok/s** active sum) |
+**10. QSA fallback prefetch-pipelined kernel** (`.../v100/volta_hmma_q16.cu`)
 
-*`nsys` kernel-time progression (stock 877.5 MHz HBM2): eager DSpark `K=7` decode **`41.87 → 35.31 ms/rnd`** (**+18.6%**); 13K prefill GPU time **`8,058 ms (1,617 tok/s) → 4,667 ms (2,792 tok/s)`** (**1.73×**, and **~48×** over the initial Phase 1 scalar port).*
+`qsa_volta_hmma_fallback_pipe_kernel` ports the union kernel's wide-route pipeline onto the single-query fallback. The synchronous body resolved, loaded K, scored QK, loaded V, and accumulated PV per 64-token tile with four barriers and zero global-load latency overlap (2 CTAs/SM at 42,880 B SMEM, so only 4 warps/SM hid the gathers). The pipelined variant:
 
-**Long-context scaling (`0 → 310K` at `max_context = 327,680`, `C=4`, ~511.5K device KV tokens, stock 877.5 MHz HBM2):**
+- Double-buffered tile resolution: tile t+1's ids → page-table gathers overlap tile t's QK and PV instead of stalling every thread at the tile head.
+- Register prefetch of tile t+1's raw K/V FP8 bytes (and scale bytes), issued during tile t's PV, dequantized into SMEM at the top of t+1.
+- 128 threads (4 warps): the load loops run 8 K chunks / 4 V row-pairs per thread instead of 16/8; storage grows to 43,392 B, still admitting 2 CTAs/SM (86,784 B of 96 KiB), lifting SMEM-bound occupancy from 4 to **8 warps/SM**.
+- QK, softmax, PV, and the two-warp partial combine keep the synchronous body's exact arithmetic (same 32-keys-per-warp scoring, same online-softmax update order, same combine loop order): **bit-identical**. Only the movement of data moved earlier.
+- **1.36–1.71× on fallback-dominated shapes**; the live cold prefill probe reached **4,669.8 tok/s** (18:53, 15,662-token digest prompt).
 
-| Context band | Prompt tokens | New tokens | TTFT | Marginal prefill | Cumulative `0 → N` | Decode |
-| --- | ---: | ---: | ---: | ---: | ---: | ---: |
-| `0 → 49K` | 49,137 | 49,137 | **21.61 s** | **2,274.0 tok/s** | `0m 22s` | 80.7 tok/s |
-| `49K → 99K` | 98,786 | 49,616 | **31.55 s** | **1,572.7 tok/s** | `0m 53s` | 90.0 tok/s |
-| `99K → 155K` | 154,646 | 55,826 | **47.07 s** | **1,186.0 tok/s** | `1m 40s` | 68.7 tok/s |
-| `155K → 193K` | 193,496 | 38,816 | **40.17 s** | **966.2 tok/s** | `2m 20s` | 78.8 tok/s |
-| **`193K → 232K`** | **232,380** | 38,850 | **46.10 s** | **842.7 tok/s** | **`3m 06s`** *(2.21× vs Qwen3.8)* | **69.1–80.6 tok/s** |
-| `232K → 271K` | 271,230 | 38,816 | **51.12 s** | **759.2 tok/s** | `3m 58s` | 69.8–79.1 tok/s |
-| **`271K → 310K`** | **310,080** | 38,816 | **57.08 s** | **680.1 tok/s** | **`4m 55s`** *(294.7 s)* | **45.6–65.1 tok/s** |
+### `e754f861` — HC prefill v2
 
-- **310K warm resumption & competing-request retention**: 100% prefix reuse across all 7 turns; after two concurrent 24.5K competing requests (`2,123–2,144 tok/s` prefill each), resuming the 310K session at `310,212` tokens retained **310,168 / 310,212** cached tokens (`3.01 s` TTFT, 0 cache losses, `31,842 MiB` peak VRAM).
-- **Perplexity (`ninfer-perplexity`, `8K/4K` windows, `prefill-chunk 4096`)**:
-  - `wikipedia_en.txt` (`2,892` scored tokens): `fc1e7eb6` BF16 KV **PPL `5.4509`** (`1.695786` NLL, `2,304.8 tok/s`) vs `9d12ed6f` BF16 KV **PPL `5.4528`** (`1.696121` NLL, `1,485.1 tok/s`, **`-0.000335` NLL**); `fc1e7eb6` FP8 KV **PPL `5.4466`** (`2,306.2 tok/s`).
-  - `ninfer-ppl-1m-v1 / quick` (`291,842` scored tokens across 4 domains, FP8 KV): **PPL `3.9146`** (`1.364719` NLL, **`1,336.6 tok/s`** — `chinese_reference 5.054`, `english_long_form 6.097`, `english_reference 5.829`, `ninfer_code 1.452`).
+**11. `hc::mix` prefill: kChunk 512 → 4096 and fused inject/reduce** (`src/ops/gated_residual/mix/fp8/v100/h2048.cu`)
 
-See [examples/configs/v100-inkling2-mini.toml](examples/configs/v100-inkling2-mini.toml) for the full 4-lane serving config (`18.9 GiB` Text + Vision + DSpark weights, `10.61 GiB` FP8 KV pool ≈ **511,500 tokens at `max_context = 327,680`**, `0 B` host cache).
+The prefill-branch HC mix ran `kChunk = 512` with a separate inject pass. V2 raises the chunk to 4096 and folds the inject into `hc_down_reduce_v100_kernel`.
 
-## Requirements
+- **24–27% faster HC mix at the production prefill shape.**
+- Bit-exact at 4096. One caveat: the 2645-token tail shows a 1 bf16 ulp accumulation-order difference.
+- Cold prefill probe: **4,775.2 tok/s**.
 
-- **GPU**: NVIDIA Tesla V100 32 GB (`sm_70`)
-- **Host RAM**: ~24–32 GiB recommended when using an 8.59 GiB host prefix cache + host-mapped DFlash2 gather weights (~11.18 GiB peak RSS in 232K testing)
-- **Toolchain**: Linux x86_64, CMake 3.28+, Ninja, C++20 compiler (GCC 13 tested), **CUDA 12.8 or 12.9** (CUDA 13 drops `sm_70`)
-- **System libraries**: `libcurl`, `liburing`, `hwloc`, `libjpeg`, FFmpeg (see [build-system guide](docs/maintainer/build-system.md))
-- **Kernel / container notes**: upstream uses `io_uring`, which requires `kernel.io_uring_disabled=0`, unlimited `memlock`, and `io_uring` allowed in your container seccomp profile if running under Podman/Docker
+### `1965e24c`..`ce51cbc5` — tier-1 upstream cherry-picks
+
+Six correctness/robustness fixes cherry-picked from `origin/volta` (drcain1/ninfer-volta) on 2026-12-17 19:46, in order:
+
+| Commit | Upstream | What it fixes |
+| --- | --- | --- |
+| `1965e24c` | `1c179a21` | serve: preserve received tool member order, omit synthetic defaults |
+| `3e90a9d2` | `9f7e60f0` | grammar: bound whitespace runs in JSON output grammars |
+| `ad0b0aad` | `10fed7e8` | tools: decode bare null as JSON null for nullable string parameters |
+| `88c8882f` | `9ef68b87` | v100/speculative: allow decaying prefix inheritance for MTP depth recovery |
+| `250d832e` | `37a539ac` | qwen4: compute next-window PLE prefetch past pending checkpoints |
+| `ce51cbc5` | `dc60e8e9` | qwen4: model card manifest + hash for the 1207 MTP weights |
+
+Post-cherry-pick regression suite (20:01–20:06, engine restarted 19:57 on the new build): cold prefill **4,805.3 tok/s** (+0.6%), 4-lane digest aggregate **777.2 tok/s** (+6.6%, acceptance 87.0% vs 80.7%), 4-lane prose +1.4% window average, 2-lane digest, verbatim, and code workloads flat, 4×30K cold and cached as in the performance table. Functional smoke checks passed: tool-call argument order and enums, bare-null nullable arguments, `json_object` and `json_schema` modes, DFlash2 acceptance across all workloads, PLE prefetch and checkpoint path (zero errors or warnings across ~4,200 log lines). No regressions found.
+
+## Profiling and the volta-revival-35B comparison (2026-12-17 afternoon)
+
+**nsys vs nvprof.** Nsight Systems 2026.1.3's CUPTI (13.3) segfaulted on the deployment host while GPU-tracing the engine (exit 139 inside `libcupti.so.13.3`, at both node and whole-graph granularity; the kernel log names it). CUDA 13 dropped `sm_70`, so the working tracer is `nvprof` from a CUDA 12.8 toolchain (`$CUDA_HOME`). Profiling artifacts are kept outside the repo tree.
+
+**Cold prefill breakdown** (31,317-token offset-100 probe, nvprof kernel trace): GPU busy **7.683 s of 7.936 s wall (96.8%)**. Shares of GPU busy: MoE experts **2.164 s (28.2%)**, dense GEMM **1.59 s (20.7%)**, QSA fallback **1.445 s (18.8%)**, HC **1.172 s (15.3%)**, GDN **0.571 s (7.4%)**. MoE is the biggest category; the **QSA fallback kernel is the single biggest kernel in the trace** and the biggest single bottleneck, which is what the cap2048 and prefetch-pipeline commits above target.
+
+**volta-revival-35B.** [ddominet/volta-revival-35B](https://github.com/ddominet/volta-revival-35B) (Apache-2.0, created 2026-12-12) serves the same model on a single V100 32 GB and claims ~6.4–7.5k tok/s prefill (6,403–6,522 at 8K deployed, 7,220–7,540 best clean harness at 15.8K), 200+ tok/s single-stream decode, 524K context, MTP7 + n-gram copy drafting with batched multi-session verify. Its conditions match this deployment's closely (same card, memory OC 877 → 1053 MHz, ECC off). At ~15.6K the gap to this build was ~1.45–1.65× against the overnight numbers. Its stack: role-split expert HMMA kernels (Q6_K and NVFP4 variants), QSA wide 4-query cooperative attention, chunked GDN WMMA, INT8 g64 elastic KV pool, n-gram table RAM-resident with background row prefetch, `--mtp-rows-verify` multi-session batching. The applicability analysis ranked the portable candidates (expert role-split port, QSA SMEM-width slice, GDN pipeline, cold n-gram ramp) at an estimated +15–25% combined, i.e. ~5.1–5.6k tok/s, still short of their 6.4–7.5k; wide 16384 calls, elastic KV/lending, checkpoint gating, and routing fusion were skipped as not applicable or already neutral in our A/Bs. Per the deployment decision the BF16 engram stays lossless (no quantization) and disk-resident (no RAM residency), which rules out their n-gram RAM-residency item; the deployed read-ahead prefetch (item 8) covers the same ground as their background row prefetch.
+
+## Rejected candidates (measured, not deployed)
+
+- **`speculative.lookup_ngram = 5` hybrid drafting**: digest 2-lane 208/165 vs 240/224 tok/s baseline; code 312/313 vs 367/360; c4 digest 600–612 vs 716; prose about the same; verbatim 390/392 vs 347/344 (+12%, the only win). Net negative on the tested digest, code, and prose mix; config restored, deployment runs without `lookup_ngram`. It may still be worth enabling for workloads dominated by verbatim JSON echo.
+- **`prefill_chunk = 8192`**: cold probe 4453.7 vs 4456.2 tok/s baseline, neutral; restored 4096. `16384` was tested later in the day and also did not improve cold prefill.
+- **`NINFER_PLE_IO_DEPTH = 512`**: tested; no cold-prefill improvement over the default 128.
+- **hc::mix down `kBK` 128 → 256**: zero gain at 11 of 12 points, +4.7% regression on final-mix tokens 8 cold; the kernel is load-latency bound, not barrier bound.
+- **MoE prefill epilogue fold** (`prepare_fp32_to_fp16` folded into the `gate_up` epilogue): correctness clean but neutral at best, 1–2% slower at bn64 m=1024. The deployed role-split kernel in `0908382e` is a different change.
+- **QSA indexer decode on-chip partition scores** (Candidate B): exact selections but 90–709% slower.
+- **Context-KV split-K 4 → 8**: `kSplitK` is an intra-CTA warp split (grid stays 320 CTAs); the naive split 8 dropped blocks 20–39 and corrected variants ran 7.3–109% slower. The launch-bounds fix in item 5 was the real win.
+- **Ungated GDN fold at tokens=8 batch=4**: 10.7% slower than legacy; the gate keeps legacy there.
+- **Flat 64 SWA splits at tokens >= 4**: regressed; only tokens==1 uses 64.
 
 ## Build
 
+Pinned toolchain (matches `build/v100-release/CMakeCache.txt`):
+
+- **nvcc**: `$CUDA_HOME/bin/nvcc` (CUDA 12.8.93; CUDA 13 drops `sm_70`)
+- **host compiler**: `g++-14` (14.3.0)
+- **target**: `NINFER_TARGET=v100`, `Release`
+
 ```bash
-git clone https://github.com/drcain1/ninfer-volta.git
-cd ninfer-volta
+cd ninfer-volta-bf16
 cmake --preset v100-release \
-  -DCMAKE_CUDA_COMPILER=/usr/local/cuda-12.8/bin/nvcc \
+  -DCMAKE_CUDA_COMPILER=$CUDA_HOME/bin/nvcc \
+  -DCMAKE_CXX_COMPILER=g++-14 \
   -DNINFER_ENABLE_DISTRIBUTED=OFF
-cmake --build --preset v100-release --parallel 2
+ninja -C build/v100-release -j1
 ```
 
-Binaries (`ninfer`, `ninfer-serve`, `ninfer-perplexity`) are built in `build/v100-release/apps/` alongside shared libraries in `build/v100-release/lib/`. On 32 GiB hosts, `--parallel 2` avoids memory pressure during large CUDA template compilations. Use `v100-dev` to build unit and model tests (see [tests/README.md](tests/README.md)).
+Use `-j1` (or very low parallelism): the SM70 CUDA template units are heavy and `libninfer_ops.so` lands at ~2.4 GB; the fork's own CI serializes large SM70 attention objects and adds swap for the same reason.
 
-## Model Conversion & Packing
+**Build layout, learned on 2026-12-17**: the QSA/attention/ops kernels live in `build/v100-release/lib/libninfer_ops.so` (relinked independently of the apps), while the engine/serve code is inside `apps/ninfer-serve` itself. An ops-only change relinks the `.so` and the next engine restart picks it up; the app binary's mtime does not move. Check `libninfer_ops.so`'s mtime, not the app's, when verifying what is deployed.
 
-NInfer uses v3 `.ninfer` model artifacts packed for Volta's weight layout (see [weight conversion](docs/weight-conversion.md) and [v2 upgrade tool](tools/upgrade_ninfer_v2_to_v3.py)). Existing `pack_volta` v3 artifacts containing DFlash2 weights work directly without repacking:
+System requirements: unlimited `memlock` (a PAM limits file such as `/etc/security/limits.d/90-ninfer-memlock.conf` for login and `sudo` sessions; the boot-time launcher raises it), `io_uring` enabled (`kernel.io_uring_disabled=0`), `libcurl`, `liburing`, `hwloc`, `libjpeg`, FFmpeg.
+
+## Run
+
+On the deployment host a launcher script wraps the manual run: it stops any running stack, drains the GPU under 2 GiB (it fails rather than launching onto a full card), sets `CUDA_DEVICE_ORDER=PCI_BUS_ID`, appends to the serve log, checks for early death at 15 s, and polls `/health` for up to 6 min.
+
+Hand-run:
 
 ```bash
-python3 -m tools.artifact.pack_volta model-v3.ninfer model-volta-v3.ninfer
+cd ninfer-volta-bf16
+ulimit -l unlimited
+CUDA_DEVICE_ORDER=PCI_BUS_ID ./build/v100-release/apps/ninfer-serve --config qwen4-v100-bf16.toml
 ```
 
-## Serving
+The log is append-only across restarts; slice it by `wc -l` before a launch.
 
-OpenAI- and Anthropic-compatible server configured for **DFlash2 K=7 + CUDA graphs** at **232K context** on a 32 GB V100:
+`CUDA_DEVICE_ORDER=PCI_BUS_ID` matters on any multi-GPU host: without it CUDA may sort a non-Volta card ahead of the V100, device 0 lands on the wrong card, the planner falls back to HostExperts, and the engine dies ~600 ms in with `routed_swiglu CPU: unsupported profile`. Hand-run CLI tools from the build tree need the same variable.
 
-```bash
-./build/v100-release/apps/ninfer-serve /path/to/model-volta-v3.ninfer \
-  --host 127.0.0.1 --port 8080 --model-id qwen3.8-27b \
-  --max-context 232000 --context-capacity auto --kv-dtype int8 \
-  --linear-state-dtype bf16 --prefill-chunk 2048 --max-concurrency 2 \
-  --host-cache-capacity 9221505024B --prefix-reuse \
-  --cuda-graph --spec dflash2 --draft-tokens 7 --spec-length-policy fixed \
-  --proposal-head optimized --preserve-thinking --vision \
-  --pending-timeout 600s --gpu-timing
-```
+## Caveats
 
-Options you may want to adjust:
-- Replace `--linear-state-dtype bf16` with `fp32` to store GDN recurrent states in FP32 (`~104 tok/s`, ~259K KV tokens).
-- Replace `--spec dflash2 --draft-tokens 7 --spec-length-policy fixed` with `--spec mtp --draft-tokens 4` for models with MTP heads instead of DFlash2.
-- Adjust `--max-context` and `--host-cache-capacity` to fit smaller host RAM budgets.
+- **QSA decode union output differs by 1–2 bf16 ulp** from the previous Mma path (selection ids/counts exact). The PPL gate was deferred while the live engine stayed up; run an offline spot check at the next maintenance window.
+- **HC prefill v2 is bit-exact at 4096 except the 2645-token tail**, which differs by 1 bf16 ulp (accumulation order).
+- **Cold prefill target ~7k tok/s not reached** (4,805.3 as of 2026-12-17 evening). The MoE prefill epilogue fold, larger `prefill_chunk` (8192, 16384), and a deeper `NINFER_PLE_IO_DEPTH` (512) all gave no gain.
+- Qualified on **Tesla V100 PCIe 32 GB** only; V100 16 GB and other Volta GPUs are out of scope. Multi-GPU / expert-parallel MoE is out of scope.
+- **No supervisor**: a dead engine stays dead; `/health` and `/metrics` (Prometheus text) are the whole surface.
 
-For **Qwen4-35B-A3B** (4-lane adaptive **DFlash2 `K=7` + Vision + CUDA graphs** at **262K context**, ~884.7K FP8 KV tokens, direct upstream `.ninfer` artifact with **no repacking**):
+## Inherited foundation (volta branch, through `b5b28e71`, tag `v100-qwen4-20261213`)
 
-```bash
-./build/v100-release/apps/ninfer-serve \
-  --config examples/configs/v100-qwen4-35b-a3b.toml \
-  /path/to/qwen4_35b_a3b.ninfer
-```
+The BF16 branch stands on the drcain1/ninfer-volta port. Condensed from the fork's earlier README (full tables survive in git history at `7e2f3de5:README.md`):
 
-Or with explicit CLI flags:
-
-```bash
-./build/v100-release/apps/ninfer-serve /path/to/qwen4_35b_a3b.ninfer \
-  --host 127.0.0.1 --port 8080 --model-id qwen4-35b-a3b \
-  --max-context 262144 --context-capacity auto \
-  --kv-dtype fp8 --linear-state-dtype fp32 --ple-placement auto \
-  --memory-headroom 512MiB --prefill-chunk 4096 --max-concurrency 4 \
-  --prefix-reuse --cuda-graph --spec dflash2 --draft-tokens 7 \
-  --proposal-head full --preserve-thinking --vision \
-  --vision-memory-budget 1GiB --pending-timeout 600s --gpu-timing
-```
-
-For **Inkling-2-Mini** (4-lane adaptive **DSpark K=7 + Vision + CUDA graphs** at **320K context**, ~511.5K FP8 KV tokens, direct upstream `.ninfer` artifact with **no repacking**):
-
-```bash
-./build/v100-release/apps/ninfer-serve \
-  --config examples/configs/v100-inkling2-mini.toml \
-  /path/to/inkling2_mini.ninfer
-```
-
-Or with explicit CLI flags:
-
-```bash
-./build/v100-release/apps/ninfer-serve /path/to/inkling2_mini.ninfer \
-  --host 127.0.0.1 --port 8080 --model-id inkling2-mini \
-  --max-context 327680 --context-capacity auto \
-  --kv-dtype fp8 --swa-kv-dtype bf16 --memory-headroom 512MiB \
-  --prefill-chunk 4096 --max-concurrency 4 \
-  --host-cache-capacity 0B --prefix-reuse \
-  --cuda-graph --spec dspark --draft-tokens 7 --proposal-head full \
-  --preserve-thinking --vision --vision-memory-budget 1GiB \
-  --pending-timeout 600s --gpu-timing
-```
-
-See [CLI](docs/cli.md), [serving](docs/serving.md), and [startup configuration](docs/startup-configuration.md) for the full option set.
-
-## Verification & Scope
-
-**Verified on V100 32 GB (`5ed940b0`, stock 877.5 MHz):**
-- **Zero register spills (`STACK:0 LOCAL:0`)** audited via `cuobjdump` across all active Volta decode and prefill kernels (`volta_prefill::prefill_kernel`, `volta_chunk_recurrence_kernel`, GDN `prepare_kernel`, `volta_finish_gemm_vec4`, `volta_gm_qpn`, and Q8/Q4 proposal kernels).
-- **FP64-reference op & real-model test suites**: `ninfer_softmax_attention_test` (**1,326/1,326**), `ninfer_gated_delta_net_test` (**400/400**), `ninfer_linear_projection_test` (**465/465 FP8 + 513/513 NVFP4**), `ninfer_linear_add_test` (**132/132 FP8 + 63/63 NVFP4**), `ninfer_linear_swiglu_test` (**74/74 FP8 + 79/79 NVFP4**), `ninfer_qwen3_5_dflash2_real_test` (20/20 accepted, `state_d2h=0 state_h2d=0`), and `ninfer_qwen3_5_dynamic_speculation_real_test` (W1/W4/W8 graph).
-- **Perplexity (`ninfer-perplexity`, `8K/4K` windows, INT8 KV, BF16 linear state)**:
-  - `wikipedia_en.txt` (`2,835` scored tokens): **PPL 5.8397** (`1,067.5 tok/s`) vs `68f0d17c` **5.8393** (`965.2 tok/s`, `+0.000075` NLL).
-  - `ninfer-ppl-1m-v1 / quick` (`261,167` scored tokens across 4 domains): **PPL 4.2388** (`588.1 tok/s`).
-- **End-to-end API qualification**: vision PNG smoke test (**161.5 tok/s**), embedded Qwen3.8 reasoning template (`xhigh`/`medium`/`low` accepted; `high` and `none`+thinking rejected with HTTP 400), 2-concurrent `xhigh` requests, and mid-stream SSE cancellation + slot reuse.
-- **Inkling-2-Mini Volta (`fc1e7eb6`, unified branch)**: `ninfer_moe_softcap_test` (**441/441**), `ninfer_relative_softmax_attention_test` (**110/110**, BF16 + FP8), `ninfer_relative_attention_prepare_test` (**186/186**), `ninfer_relative_attention_chain_test` (**4/4**), `ninfer_loop_message_test` (**72/72**), `ninfer_sigmoid_route_test` (**52/52**), `ninfer_sliding_window_attention_test` (**556/556**, incl. `group3_volta`), `ninfer_softmax_attention_test` (**1,326/1,326**), `ninfer_markov_head_test` (**39/39**), `ninfer_linear_{projection,split,pair,bias,swiglu}_test --format bf16` (**6,549/6,549**), `ninfer_linear_projection_test --format fp8/nvfp4` (**978/978**), `ninfer_gated_delta_net_test` (**400/400**), `ninfer_inkling2_execution_test --gpu`, `ninfer_inkling2_loading_test --gpu`, `ninfer-perplexity` (`wikipedia_en.txt` BF16 KV `-0.000335` NLL vs `9d12ed6f`, `ninfer-ppl-1m-v1 / quick` **PPL `3.9146`** at `1,337 tok/s`), `0 → 310K` prefill & warm-resumption qualification (`310,168 / 310,212` reused, 0 cache losses), plus Qwen3.8 27B unified-binary regression verification (`wikipedia_en.txt` **PPL `5.839717`** exact match + DFlash2 `K=7` CUDA-graph generation).
-
-- **Qwen4-35B-A3B Volta (`90ecc8db` → `87768df3` → `f48126e0` → `b5b28e71`, synced through upstream `c64a4600`, tag `v100-qwen4-20261213`)**: **Zero register spills (`STACK:0 LOCAL:0`)** audited via `cuobjdump` across all QSA `HMMA.884` / `BlockUnion`, `hc::mix` FP8 (30 kernels), non-persistent 8-CTA/SM `nvfp4_h2048` MoE (23 kernels, decode `REG:64/63 STACK:0 LOCAL:0`), PLE `gate_conv_record_v100_kernel` (`8,340 B` SMEM), and FP8 `topk` (16 kernels) Volta kernels; **GPT-6.3 Astra 6-turn review approved (`0 P0 / 0 P1`)**; **all FP64-reference op suites green**: `ninfer_gated_residual_test` (**933/933**), `ninfer_moe_block_scaled_test` (**422/422**, incl. `nvfp4_h2048` and `fp8` `h2560_i640_e512_k10`), `ninfer_ple_test` (**247/247**), `ninfer_linear_topk_test` (**628/628**), `ninfer_linear_add_test` (**653/653**), `ninfer_linear_swiglu_test` (**515/515**), `ninfer_linear_split_test` (**1,496/1,496**), `ninfer_linear_projection_test` (`bf16` 4,479 / `fp8` 465 / `nvfp4` 513 / `q4` 488 / `q5` 277 / `q6` 127 / `q8` `t=1..256` 685), `ninfer_qsa_prepare_test` (**417/417**), `ninfer_qsa_indexer_test` (**103/103**), `ninfer_qsa_sparse_gqa_test` (**988/988**, incl. `BlockUnion`, ragged, split-K, graph patching), `ninfer_gdn_input_proj_conv_{snapshot,record}_test` (**625/625**), `ninfer_embedding_test` (**120/120**), `ninfer_context_kv_materialize_test` (**131/131**), `ninfer_sliding_window_attention_test` (**616/616**); lookup & speculative suites green (`ninfer_context_lookup_test`, `ninfer_speculative_round_plan_test`, `ninfer_speculative_controller_test`, `ninfer_cli_options_test`, `ninfer_serve_options_test`, `ninfer_decode_graph_suite_test`); real-model tests (`ninfer_qwen4_loading_real_test --ple-budget`, `ninfer_qwen4_dynamic_speculation_real_test` `TP1 eager/graph K=2,3`, `ninfer_qwen4_dflash2_real_test` all 4 modes `full`/`optimized`/`eager`/`adaptive` incl. 4-row decode, packed prefill, and exact prefix reuse); `ninfer-perplexity` (`qwen4_35b_a3b`: `wikipedia_en.txt` **PPL `6.3607`**, `ninfer-ppl-1m-v1 / quick` **PPL `4.6149`** at `1,851 tok/s`, decode-path `context=8` **`5.1787` NLL**; `swift_qwen4_35b_a3b` `b5b28e71`: `wikipedia_en.txt` **PPL `6.2682`** vs `6.2672` base at **`3,188 tok/s`** warm); 5-mode `ninfer-serve` exact-match + sampled (`T=0.7`) + concurrent `C=2` lookup verification; live 121K prefill + Vision + `C=4` serving qualification at both **877.5 MHz** and **1053 MHz**; plus unified-binary regression verification for **Qwen3.8 27B** (`wikipedia_en.txt` **PPL `5.839717`** exact match + DFlash2 `K=7` `99.9 tok/s`) and **Inkling-2-Mini** (`wikipedia_en.txt` **PPL `5.4486`**, `ninfer_moe_softcap_test` **441/441**, `ninfer_relative_softmax_attention_test` **110/110**, DSpark `K=7` live check).
-
-**Known limitations / out of scope:**
-- Qualified on **Tesla V100 PCIe 32 GB** with **Qwen4-35B-A3B** (up to 262K max context, ~884.7K KV tokens), **Inkling-2-Mini** (up to 320K / `327,680`), and **Qwen3.5/3.8 27B** (up to 232K). V100 16 GB and other Volta GPUs are not qualified.
-- Multi-GPU / expert-parallel MoE (`GLM-5.3-Flash`, `Qwen3.6-35B-A3B`) kernels remain out of scope for single-GPU V100.
+- **Native `sm_70` `HMMA.884` kernels everywhere**: upstream targets Blackwell/Hopper and drops `sm_70`; the port implements native Volta tensor-core kernels and runtime scheduling without hardware FP4/FP8/BF16 tensor cores or TMA. Every active decode/prefill kernel is audited with `cuobjdump` for `STACK:0 LOCAL:0`.
+- **Qwen4-35B-A3B port**: QSA `sparse_gqa` HMMA.884 + `BlockUnion` cut 8K prefill QSA **17.5×** (3,525 → 201 ms) and decode QSA ~**2.8×** (149 → 43 µs/call); non-persistent 8-CTA/SM NVFP4 MoE cut cold `complete ind M=8` **-11.7%** and Qwen4 DFlash2 decode **-0.28 ms/round**; fused GDN `input_proj + conv1d/SiLU/split + control` at **42.6 µs/call**; fused `hc::mix` FP8 (2-kernel SIMT for `m <= 2`, 3-kernel HMMA pipeline for `3 <= m <= 16`); native FP8 proposal head **12.1×** (6.85 ms → 567 µs/call); HMMA.884 drafter SWA ~**10×** (16.1 µs short-context, 25.3 µs full 2K window); load-time `VoltaQpn` FP8/Q8/Q4 prepacking, zero artifact repacking.
+- **Astra 6.3 lossless kernels + async GDN fold (`b5b28e71`)**: bijective SMEM bank-conflict swizzles, `tok_max` tracking (-105 µs/rnd), exact `__byte_perm` Q8 unpack (-31 µs/rnd), 3-chain PLE conv (-55.4%), and the Qwen4 async GDN fold on a side stream: clean DFlash2 `K=7` **15.46–15.56 → 14.99–15.15 ms/rnd** (+2.7–3.2%), identical-round **+3.18%**.
+- **End-to-end Qwen4-35B-A3B** (1053 MHz, Host RAM PLE era): 8K prefill **976 → 4,310 tok/s (4.42× wall)**; DFlash2 `K=7` per-round **47.5 → 15.0–15.1 ms (~3.15×)**; ordinary `T=1` **74.5 → 119.4 tok/s (+60.3%)**; live `C=4` 227.0 tok/s wall.
+- **Context-lookup n-gram drafting (`--lookup-ngram` / `--lookup-draft-tokens`)**: standalone mode **2.8–4.3×** on copy/edit/tool-echo workloads (up to ~497.7 tok/s, zero neural drafter VRAM); hybrid `--spec dflash2 --lookup-ngram 5` best on pure verbatim echo (491.8 tok/s). Not enabled in the current deployment (see rejected candidates).
+- **Other models on the unified binary**: Qwen3.5/3.8 27B (GDN + NVFP4) at 232K (`0 → 230K` prefill 11m42s → 6m52s, 1.71×; 104.8 tok/s decode at 1K; wikipedia PPL 5.8397), and Inkling-2-Mini (looped MoE + vision + DSpark `K=7`) at 320K.
+- **Verification**: FP64-reference op suites green across the port (`ninfer_softmax_attention_test` 1,326/1,326, `ninfer_gated_delta_net_test` 400/400, QSA suites 417/417 + 103/103 + 988/988, `ninfer_qwen4_dflash2_real_test` all 4 modes, and the rest); GPT-6.3 Astra review `0 P0 / 0 P1` on the Qwen4 Volta kernels.
 
 ## Credits & License
 
-Built on [Neroued/NInfer](https://github.com/Neroued/ninfer), with Volta porting work building on [geoffwatts/ninfer-v100](https://github.com/geoffwatts/ninfer-v100), [liujun-7788/ninfer-v3-v100](https://github.com/liujun-7788/ninfer-v3-v100), `ninfer-v100-fast`, and Infernix. Exact provenance and retained third-party notices are in [third_party/volta/NOTICE](third_party/volta/NOTICE).
+Built on [Neroued/NInfer](https://github.com/Neroued/ninfer), with Volta porting work building on [geoffwatts/ninfer-v100](https://github.com/geoffwatts/ninfer-v100), [liujun-7788/ninfer-v3-v100](https://github.com/liujun-7788/ninfer-v3-v100), `ninfer-v100-fast`, and Infernix. Design ideas ported from [ddominet/volta-revival-35B](https://github.com/ddominet/volta-revival-35B) (Apache-2.0): the QSA union prefill data-movement/prefetch approach, the MoE role-split `gate_up` prefill kernel design (ported in `src/ops/moe/kernels/cuda/block_scaled/nvfp4/v100/h2048_i512_e256_k8.cu`), and the PLE read-ahead/prefetch idea. Exact provenance and retained third-party notices are in [third_party/volta/NOTICE](third_party/volta/NOTICE).
 
 Licensed under [Apache 2.0](LICENSE).
