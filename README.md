@@ -13,6 +13,43 @@ Native C++/CUDA LLM inference for **NVIDIA Tesla V100 32 GB (`sm_70`)**, forked 
 
 `origin/volta` has moved past the merge point (Tier B prefill, RHT+INT4 KV cache, GDN recurrence work; tip `9ef68b87`). Six tier-1 correctness/robustness fixes from it are cherry-picked into `volta-bf16` (see the optimization shift below); the rest of the post-`b5b28e71` work is not merged.
 
+## Model files
+
+Both files below are Apache-2.0 and live on Hugging Face. Downloads go through the [Hugging Face CLI](https://huggingface.co/docs/huggingface-cli/index) (`pip install huggingface_hub[cli]`, then `hf download`).
+
+### Main model (NVFP4, DFlash2 drafter included)
+
+| | |
+| --- | --- |
+| Repo | [neroued/Qwen4-35B-A3B-NInfer](https://huggingface.co/neroued/Qwen4-35B-A3B-NInfer) |
+| File | [`qwen4_35b_a3b.ninfer`](https://huggingface.co/neroued/Qwen4-35B-A3B-NInfer/blob/main/qwen4_35b_a3b.ninfer) (34,205,684,228 bytes; NVFP4 experts/dense, DFlash2 drafter included) |
+
+```bash
+hf download neroued/Qwen4-35B-A3B-NInfer qwen4_35b_a3b.ninfer
+```
+
+Provenance: neroued's offline NVFP4 conversion of [`Qwen/Qwen4-35B-A3B`](https://huggingface.co/Qwen/Qwen4-35B-A3B) with the DFlash2 drafter from `RadixArk/Qwen4-35B-A3B-Dflash2`. This is **not** the NVIDIA `nvidia/Qwen4-35B-A3B-NVFP4` repo.
+
+### BF16 engram (PLE) table
+
+| | |
+| --- | --- |
+| Repo | [WaveCut/Qwen4-35B-A3B-ngram-table-NInfer-all](https://huggingface.co/WaveCut/Qwen4-35B-A3B-ngram-table-NInfer-all) |
+| File | [`Qwen4-35B-A3B-ngram-table-BF16-ninfer-v3.ninfer`](https://huggingface.co/WaveCut/Qwen4-35B-A3B-ngram-table-NInfer-all/blob/main/Qwen4-35B-A3B-ngram-table-BF16-ninfer-v3.ninfer) (40,960,921,600 bytes) |
+
+```bash
+hf download WaveCut/Qwen4-35B-A3B-ngram-table-NInfer-all Qwen4-35B-A3B-ngram-table-BF16-ninfer-v3.ninfer
+```
+
+The repo was renamed from `WaveCut/Qwen4-35B-A3B-ngram-table-NInfer-v3` to `...-NInfer-all`; the old URL redirects to the same repo. The repo also carries IQ4_NL and Q8_0 table variants.
+
+Wiring it up in the config: the standalone BF16 table plugs in with `ngram_table = <path>` and `ple_placement = "disk"` (or `"host"`). Omitting `ngram_table` falls back to the NF4 table embedded in the main model file.
+
+### Related repos
+
+- Base model for attribution: [Qwen/Qwen4-35B-A3B](https://huggingface.co/Qwen/Qwen4-35B-A3B) (Apache-2.0)
+- Engine fork: [anor-taur/ninfer-volta-bf16](https://github.com/anor-taur/ninfer-volta-bf16), branch `volta-bf16`
+
 ## Deployment configuration
 
 **Qwen4-35B-A3B** (40 layers, 256 routed NVFP4 experts top-8 + FP8 shared expert, 10 QSA 1M-context sparse-GQA layers, 30 GDN linear-attention layers, `hc::mix` Hyper-Connections, vision encoder, 5-layer SWA DFlash2 `K=7` drafter) served from `qwen4-v100-bf16.toml`:
