@@ -30,8 +30,6 @@ Native C++/CUDA LLM inference for **NVIDIA Tesla V100 32 GB (`sm_70`)**, forked 
 | Vision | on, `memory_budget = "1GiB"` |
 | Server | `<HOST>:<PORT>`, `max_tokens = 32768` |
 
-The deployment toml lives in the worktree and is **deliberately untracked**: it carries the bearer key (kept outside the repo, at a path of your choosing, e.g. `<API_KEY_PATH>`). Do not commit it.
-
 Boot: startup calibration varies with page-cache state (15 s budget; the tier-1 build reached `engine ready` in 11.7 s warm, 26 calibration anchors; cold boots with a full engram read run up to ~4.5 min). The serve log appends across restarts; health is `GET /health` on the serving port. There is no supervisor: if the engine dies, nothing restarts it.
 
 ## Measured performance (2026-12-17 evening, tier-1 build)
@@ -51,7 +49,7 @@ The cold prefill probe progressed through the day: **4,458.7 tok/s** (overnight 
 
 ## 2026-12-17 optimization shift
 
-Eleven patches in six commits, plus six tier-1 upstream cherry-picks, all committed to `volta-bf16` and deployed: the live engine runs the tier-1 build, restarted 19:57. Everything here is committed except the local `startup.inl` debug print (see Caveats).
+Eleven patches in six commits, plus six tier-1 upstream cherry-picks, all committed to `volta-bf16` and deployed: the live engine runs the tier-1 build, restarted 19:57.
 
 ### `47c2da38` — overnight batch: GDN fold, QSA decode union, SWA split, calibration, KV bounds
 
@@ -99,7 +97,7 @@ One line: `__launch_bounds__(128, (Tiles == 1 && UseGm) ? 8 : 4)` → `__launch_
 
 ### `0908382e` — MoE role-split prefill + PLE read-ahead
 
-**7. MoE role-split `gate_up` prefill kernels** (`src/models/qwen4/models/block_scaled/nvfp4/v100/h2048_i512_e256_k8.cu`)
+**7. MoE role-split `gate_up` prefill kernels** (`src/ops/moe/kernels/cuda/block_scaled/nvfp4/v100/h2048_i512_e256_k8.cu`)
 
 - bn32: **+5.0–5.2%** at m=256/512; bn64: **+1.8%** at m=1024; neutral at m=2048. Bit-identical output.
 
@@ -209,19 +207,17 @@ ulimit -l unlimited
 CUDA_DEVICE_ORDER=PCI_BUS_ID ./build/v100-release/apps/ninfer-serve --config qwen4-v100-bf16.toml
 ```
 
-Endpoint `<HOST>:<PORT>`, bearer key read from `<API_KEY_PATH>` (never from inside the repo). The log is append-only across restarts; slice it by `wc -l` before a launch.
+The log is append-only across restarts; slice it by `wc -l` before a launch.
 
 `CUDA_DEVICE_ORDER=PCI_BUS_ID` matters on any multi-GPU host: without it CUDA may sort a non-Volta card ahead of the V100, device 0 lands on the wrong card, the planner falls back to HostExperts, and the engine dies ~600 ms in with `routed_swiglu CPU: unsupported profile`. Hand-run CLI tools from the build tree need the same variable.
 
 ## Caveats
 
-- **`src/runtime/engine/startup.inl` carries a local, uncommitted `[plan]` debug patch** (fprintf of placement candidates and skips inside `build_local_model`). It is in the deployed binary (boot logs show `[plan]` lines) and stays out of commits unless that changes.
 - **QSA decode union output differs by 1–2 bf16 ulp** from the previous Mma path (selection ids/counts exact). The PPL gate was deferred while the live engine stayed up; run an offline spot check at the next maintenance window.
 - **HC prefill v2 is bit-exact at 4096 except the 2645-token tail**, which differs by 1 bf16 ulp (accumulation order).
 - **Cold prefill target ~7k tok/s not reached** (4,805.3 as of 2026-12-17 evening). The MoE prefill epilogue fold, larger `prefill_chunk` (8192, 16384), and a deeper `NINFER_PLE_IO_DEPTH` (512) all gave no gain.
 - Qualified on **Tesla V100 PCIe 32 GB** only; V100 16 GB and other Volta GPUs are out of scope. Multi-GPU / expert-parallel MoE is out of scope.
-- **No supervisor**: a dead engine stays dead; `/health` and `/metrics` (Prometheus text, key-gated) are the whole surface.
-- The deployment toml (`qwen4-v100-bf16.toml`) is untracked because it embeds the bearer key.
+- **No supervisor**: a dead engine stays dead; `/health` and `/metrics` (Prometheus text) are the whole surface.
 
 ## Inherited foundation (volta branch, through `b5b28e71`, tag `v100-qwen4-20261213`)
 
