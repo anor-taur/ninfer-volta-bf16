@@ -47,6 +47,19 @@ Single Tesla V100 PCIe 32 GB, memory clock 1053 MHz (over the stock 877.5 MHz), 
 
 The cold prefill probe progressed through the day: **4,458.7 tok/s** (overnight baseline, 04:55) → **4,475.6 tok/s** (MoE role-split + PLE read-ahead, `0908382e`) → **4,669.8 tok/s** (QSA fallback capacity + prefetch pipeline, `7ab37ddb`/`cabfdac4`) → **4,775.2 tok/s** (HC prefill v2, `e754f861`) → **4,805.3 tok/s** (tier-1 cherry-picks, `ce51cbc5`). The ~7k tok/s cold prefill target is not reached yet.
 
+### Real-world live workload (dashboard snapshot)
+
+Live serving telemetry from the dashboard, a session of 152 finished requests with a max of 4 concurrent lanes, captured 2026-12-17 22:44 on the dashboard clock. This is real traffic, complementary to the synthetic benchmark tables above.
+
+| Metric | Result | Notes |
+| --- | --- | --- |
+| Prefill rate | **1,568.6 tok/s** last | median 1,582.5 (22:23:41), best **4,491.1** (22:04:29) |
+| Single-stream decode | **125.0 tok/s** last | mean 159.1 (22:13:43), best **327.4** (22:23:13) |
+| Parallel decode | **257.6 tok/s** last | mean 236.7, best 320.8; lanes now 0, max lanes this run 4 |
+| DFlash2 acceptance | **43.3%** | draft acceptance across the session |
+| Host context cache | **38.3%** | share of cached context reused |
+| Finished requests | **152** | session snapshot |
+
 ## 2026-12-17 optimization shift
 
 Eleven patches in six commits, plus six tier-1 upstream cherry-picks, all committed to `volta-bf16` and deployed: the live engine runs the tier-1 build, restarted 19:57.
