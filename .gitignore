@@ -68,3 +68,8 @@ profiles/
 *.toml
 !/ninfer.example.toml
 !/examples/configs/*.toml
+
+# Local backup files (may contain secrets; never stage)
+*.toml.bak*
+*.bak
+*.bak-*

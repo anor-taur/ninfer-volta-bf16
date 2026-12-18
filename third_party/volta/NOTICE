@@ -11,3 +11,13 @@ Native full-width Volta prefill MMA fragment math adapted from local ninfer-all
 revision d0c28d90 (Apache License 2.0), specifically
 src/ops/softmax_attention/dense/causal_cache/small_t_sm70.cuh and prompt_sm70.cu.
 The full-batch gathered-INT8 adapter and scheduling are maintained in this fork.
+
+Design ideas and component designs ported from https://github.com/ddominet/volta-revival-35B
+(Apache License 2.0); the copyright in that work remains with its authors:
+the QSA union prefill data-movement/prefetch approach (double-buffered tile resolution
+and register prefetch, src/ops/softmax_attention/qsa/), the MoE role-split gate_up
+prefill kernel design (expert_hmma_sm70_q6_rs / expert_hmma_sm70_nvfp4_rs, ported in
+src/ops/moe/kernels/cuda/block_scaled/nvfp4/v100/h2048_i512_e256_k8.cu), and the
+PLE read-ahead/prefetch idea (next-window optional reads drained behind current GPU
+work, src/models/qwen4/program/). All three are re-implemented for this stack's
+Qwen4 kernels; no source code was copied verbatim.

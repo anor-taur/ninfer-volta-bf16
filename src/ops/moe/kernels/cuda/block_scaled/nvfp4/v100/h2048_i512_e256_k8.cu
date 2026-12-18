@@ -1151,7 +1151,7 @@ __global__ __launch_bounds__(256, 2) void grouped_gate_up_prefill_bn64_v100(
     }
 }
 
-// ---------- Role-split prefill gate_up (design ported from volta-revival-35B
+// ---------- Role-split prefill gate_up (design ported from ddominet/volta-revival-35B
 // expert_hmma_sm70_q6_rs / expert_hmma_sm70_nvfp4_rs, Apache-2.0) ----------
 //
 // The CTA's eight warps split into two roles over the same grouped gate_up tile
