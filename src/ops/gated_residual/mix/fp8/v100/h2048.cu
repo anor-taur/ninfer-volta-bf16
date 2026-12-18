@@ -27,7 +27,7 @@ constexpr int kPartStride    = kRank + kStreams; // 260 (256 down + 4 inject row
 constexpr int kFusedGemvMaxM        = 2;
 constexpr int kFusedHmmaMaxM        = 16;
 constexpr int kFusedHmmaBatchedMaxM = 32;
-constexpr int kChunk                = 512;
+constexpr int kChunk                = 4096;
 constexpr int kDownSplitSmall       = 16;
 
 __device__ __forceinline__ int hc_w_row(int row) {
@@ -389,14 +389,17 @@ __global__ __launch_bounds__(128, 4) void hc_down_hmma_small_v100_kernel(
     }
 }
 
-template <bool StreamMax = false>
+// HasInject: the prefill branch folds hc_inject_v100_kernel's work in here (one block per token, the
+// same 256-thread mapping, the same warp/block reduction order), so j is bit-identical and the separate
+// inject launch disappears. StreamMax/HasInject default keeps every existing instantiation byte-identical.
+template <bool StreamMax = false, bool HasInject = false>
 __global__ __launch_bounds__(256) void hc_down_reduce_v100_kernel(
     const float* __restrict__ partials, const unsigned* __restrict__ max_buf,
     const __nv_bfloat16* __restrict__ z_bf16, float* __restrict__ scales_out,
     std::uint8_t* __restrict__ fb_out, const std::uint8_t* __restrict__ codes,
     const __nv_bfloat16* __restrict__ scales, __nv_bfloat16* __restrict__ out_u,
     half* __restrict__ out_u_fp16, const float* __restrict__ inj_partials,
-    float* __restrict__ j_out, int count, int splits) {
+    float* __restrict__ j_out, const __nv_bfloat16* __restrict__ w_inj, int count, int splits) {
     const int tok = int(blockIdx.x);
     const int row = int(threadIdx.x); // 0..255
     if (tok >= count) return;
@@ -459,6 +462,46 @@ __global__ __launch_bounds__(256) void hc_down_reduce_v100_kernel(
         const auto* pt = inj_partials + std::int64_t(tok) * kStreams * kStreams + row;
         const float v  = pt[0] + pt[kStreams] + pt[2 * kStreams] + pt[3 * kStreams];
         j_out[std::int64_t(tok) * kStreams + row] = 2.0f * common::sigmoid(v * 0.25f);
+    }
+    if constexpr (HasInject) {
+        // Same element mapping (i = row*8, stride 2048, four passes), same warp_reduce_sum and
+        // cross-warp order as hc_inject_v100_kernel, so j is bit-identical.
+        const auto* zx = z_bf16 + std::int64_t(tok) * kTotal;
+        float dots[kStreams]{};
+        for (int i = row * 8; i < kTotal; i += 256 * 8) {
+            const uint4 xv = __ldg(reinterpret_cast<const uint4*>(zx + i));
+            const float2 x0 = common::bf16x2_bits_to_float2(xv.x);
+            const float2 x1 = common::bf16x2_bits_to_float2(xv.y);
+            const float2 x2 = common::bf16x2_bits_to_float2(xv.z);
+            const float2 x3 = common::bf16x2_bits_to_float2(xv.w);
+#pragma unroll
+            for (int s = 0; s < kStreams; ++s) {
+                const uint4 wv = __ldg(reinterpret_cast<const uint4*>(w_inj + s * kTotal + i));
+                const float2 w0 = common::bf16x2_bits_to_float2(wv.x);
+                const float2 w1 = common::bf16x2_bits_to_float2(wv.y);
+                const float2 w2 = common::bf16x2_bits_to_float2(wv.z);
+                const float2 w3 = common::bf16x2_bits_to_float2(wv.w);
+                dots[s] = fmaf(x0.x, w0.x, fmaf(x0.y, w0.y, dots[s]));
+                dots[s] = fmaf(x1.x, w1.x, fmaf(x1.y, w1.y, dots[s]));
+                dots[s] = fmaf(x2.x, w2.x, fmaf(x2.y, w2.y, dots[s]));
+                dots[s] = fmaf(x3.x, w3.x, fmaf(x3.y, w3.y, dots[s]));
+            }
+        }
+        __shared__ float isums[kStreams][8];
+        const int warp = row >> 5;
+        const int lane = row & 31;
+#pragma unroll
+        for (int s = 0; s < kStreams; ++s) {
+            const float v = common::warp_reduce_sum(dots[s]);
+            if (lane == 0) isums[s][warp] = v;
+        }
+        __syncthreads();
+        if (row < kStreams) {
+            float total = 0.0f;
+#pragma unroll
+            for (int w = 0; w < 8; ++w) total += isums[row][w];
+            j_out[std::int64_t(tok) * kStreams + row] = 2.0f * common::sigmoid(total * 0.25f);
+        }
     }
 }
 
@@ -1275,31 +1318,34 @@ void launch_v100_h2048(Weights w, const Tensor& z, Tensor& out, Tensor* j, Works
             continue;
         }
 
-        if (j_out) {
-            hc_inject_v100_kernel<<<m, 256, 0, stream>>>(z_in, w_inj, j_out, m);
-            CUDA_CHECK(cudaGetLastError());
-        }
-
         if (m <= 8) {
+            if (j_out) {
+                hc_inject_v100_kernel<<<m, 256, 0, stream>>>(z_in, w_inj, j_out, m);
+                CUDA_CHECK(cudaGetLastError());
+            }
             hc_down_hmma_small_v100_kernel<1, false>
                 <<<dim3(kRank / 32, kDownSplitSmall), 128, 0, stream>>>(z_in, dn_codes, s.partials,
                                                                         s.split_max, m);
             CUDA_CHECK(cudaGetLastError());
             hc_down_reduce_v100_kernel<false><<<m, kRank, 0, stream>>>(
                 s.partials, s.split_max, z_in, s.scales, s.fb, dn_codes, dn_sc, s.u, s.u_fp16,
-                nullptr, nullptr, m, kDownSplitSmall);
+                nullptr, nullptr, nullptr, m, kDownSplitSmall);
             CUDA_CHECK(cudaGetLastError());
             hc_up_hmma_small_v100_kernel<1><<<kWidth / 8, 128, 0, stream>>>(
                 s.u, s.u_fp16, s.scales, s.fb, z_in, up_codes, up_sc, x_out, m);
             CUDA_CHECK(cudaGetLastError());
         } else if (m <= kFusedHmmaMaxM) {
+            if (j_out) {
+                hc_inject_v100_kernel<<<m, 256, 0, stream>>>(z_in, w_inj, j_out, m);
+                CUDA_CHECK(cudaGetLastError());
+            }
             hc_down_hmma_small_v100_kernel<2, false>
                 <<<dim3(kRank / 32, kDownSplitSmall), 128, 0, stream>>>(z_in, dn_codes, s.partials,
                                                                         s.split_max, m);
             CUDA_CHECK(cudaGetLastError());
             hc_down_reduce_v100_kernel<false><<<m, kRank, 0, stream>>>(
                 s.partials, s.split_max, z_in, s.scales, s.fb, dn_codes, dn_sc, s.u, s.u_fp16,
-                nullptr, nullptr, m, kDownSplitSmall);
+                nullptr, nullptr, nullptr, m, kDownSplitSmall);
             CUDA_CHECK(cudaGetLastError());
             hc_up_hmma_small_v100_kernel<2><<<kWidth / 8, 128, 0, stream>>>(
                 s.u, s.u_fp16, s.scales, s.fb, z_in, up_codes, up_sc, x_out, m);
@@ -1310,9 +1356,17 @@ void launch_v100_h2048(Weights w, const Tensor& z, Tensor& out, Tensor* j, Works
             hc_down_prefill_v100_kernel<<<grid, 256, 0, stream>>>(z_in, dn_codes, s.partials,
                                                                   s.split_max, m, splits);
             CUDA_CHECK(cudaGetLastError());
-            hc_down_reduce_v100_kernel<false><<<m, kRank, 0, stream>>>(
-                s.partials, s.split_max, z_in, s.scales, s.fb, dn_codes, dn_sc, s.u, s.u_fp16,
-                nullptr, nullptr, m, splits);
+            // Prefill: inject folded into the reduce (one fewer launch per chunk; j bit-identical).
+            if (j_out)
+                hc_down_reduce_v100_kernel<false, true>
+                    <<<m, kRank, 0, stream>>>(s.partials, s.split_max, z_in, s.scales, s.fb,
+                                              dn_codes, dn_sc, s.u, s.u_fp16, nullptr, j_out, w_inj,
+                                              m, splits);
+            else
+                hc_down_reduce_v100_kernel<false, false>
+                    <<<m, kRank, 0, stream>>>(s.partials, s.split_max, z_in, s.scales, s.fb,
+                                              dn_codes, dn_sc, s.u, s.u_fp16, nullptr, nullptr,
+                                              nullptr, m, splits);
             CUDA_CHECK(cudaGetLastError());
             hc_up_prefill_v100_kernel<<<dim3(kWidth / 32, common::div_up(m, 64)), 256, 0, stream>>>(
                 s.u, s.u_fp16, s.scales, s.fb, z_in, up_codes, up_sc, x_out, m);
